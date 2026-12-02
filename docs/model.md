@@ -1,6 +1,7 @@
 # The model
 
-Everything here is in `liqsim-core`; this page states it without the code.
+Everything here is in `liqsim-core`; this page states it without the code. The first half is `replay`;
+the second, from [The venue](#the-venue), is `venue` and `stress`.
 
 ## Inputs
 
@@ -60,3 +61,74 @@ and the **fate** is *during closure* (executed before `resume`), *after resume*,
 Per rule: notional **spared** (survived); the share of the unreached and of the reached notional spared;
 notional executed **later**, after `resume`; and the sums of trader + and venue cost, with the largest single
 venue cost.
+
+## The venue
+
+### Parties and accounting
+
+Every party holds a signed size `q` (positive long) and cash `C`, and its equity at mark `m` is `C + q·m`.
+A trader starts with `C = collateral − q·entry`. The backstop starts with `C = capital` and no position. The
+book's **makers** stand for everyone outside the modelled traders: they start holding the other side of any
+imbalance between the traders' longs and shorts, entered at the starting mark, and take the other side of
+every book fill.
+
+A trade of `Δ` units at price `p` changes one party's `(q, C)` by `(+Δ, −Δ·p)` and the other's by
+`(−Δ, +Δ·p)`. Every transfer is one of these, or a takeover (a trader's whole `(q, C)` moves to the backstop),
+or a fee or insurance payment (cash moves between two parties). So the sum of cash never changes, net size is
+always zero, and the sum of equity at any mark is constant.
+
+### Margin
+
+With maximum leverage `L`, maintenance margin is `mmr · |q| · m` with `mmr = 1 / (2L)`. A position is **under
+maintenance** when its equity is below that, and **bankrupt** when its equity is at or below zero. Its
+**bankruptcy price** is where equity is zero: `−C / q`.
+
+### A step
+
+At each tick `(time, mark, closed)`:
+
+1. While `closed`, the band's reference is the mark at the last open tick. Each step starts with fresh depth:
+   `book_closed` while shut, `book_open` otherwise.
+2. Positions are taken most distressed first (lowest equity ÷ maintenance), ties by order. A position is
+   **due** when it has been under maintenance, tested at the mark (clamped to `reference × (1 ± band)` while
+   shut, if a band is set), for `guard_steps` consecutive closed steps, or for one step while open. A
+   bankrupt position is always due.
+3. A due position goes down the waterfall:
+   - **Book**, if its equity is positive and at least `backstop_trigger` × maintenance. It sells (a long) or
+     buys (a short) `fraction` of the position if its notional is above `above_usd`, otherwise all of it,
+     into the side of the book it hits, starting after the depth already taken this step and going no further
+     than `max_slippage_bps`. The fill is at `m · (1 ∓ avg_bps / 10⁴)`. A fee of `fee_rate` × notional goes to
+     the backstop. If the position is now closed with negative cash, the backstop pays the shortfall
+     (insurance) and the trader ends at zero. If what is left is still healthy above the backstop line, the
+     rest waits for the next step.
+   - **Backstop**, if it is enabled, the combined position stays within `max_inventory_usd` at the mark, and
+     its equity plus the position's stays at or above zero. The position and its cash move to the backstop.
+   - **ADL**, if the position is bankrupt and ADL is on. Opposite-side traders with positive equity are ranked
+     by `r × ℓ` if profitable and `r ÷ ℓ` if not, where `r = q(m − entry) / (|q|·entry)` and `ℓ = |q|·m /
+     equity`; highest first. Each closes against the bankrupt position at its bankruptcy price, as much as both
+     hold, but no more than leaves the counterparty at zero equity.
+   - **Forced**, for anything a bankrupt position still holds: it moves to the backstop past its limits.
+   - A solvent position the backstop cannot take goes to the book whole; the rest waits for the next step, or
+     goes to ADL and forced if the fill left it bankrupt.
+4. The backstop unwinds, unless it is shut and `unwind_when_closed` is off: it trades up to
+   `unwind_participation` of the depth within `unwind_max_bps`, after what liquidations took this step.
+
+### Results
+
+Per run: traders liquidated by the deepest stage each reached, and notional at each stage (size × mark at the
+event); the **traders' cost of liquidation**, each liquidated trader's equity before the step's waterfall
+(floored at zero) less what they kept; the **deficit**, negative equity at the start of a liquidation; the
+accounts ADL closed against and their **haircut**, `size · |bankruptcy price − mark|`; the backstop's takeovers,
+forced takeovers, insurance paid, PnL, lowest equity, peak and final inventory; and **bad debt**, the
+backstop's negative equity at the end.
+
+### Stress
+
+`stress` runs the scenario's shock at each size, on the path [`weekend_path`] builds: the mark flat while
+open, a straight line through `during_closure` of the move while shut, then the rest of the move at the reopen
+and flat after. For each, `min_backstop_capital` bisects on the backstop's capital for the least that sends
+nothing to ADL or a forced takeover. ADL notional is not monotone in capital (a bigger backstop can spend
+itself on an early deficit and leave a later position to ADL), but a capital that is clean stays clean with
+more, which is what the bisection needs; the property tests check it.
+
+[`weekend_path`]: ../crates/liqsim-core/src/venue/scenario.rs

@@ -6,6 +6,9 @@
 //! happened, replays each one on the perp's price path under a different rule, and scores the result:
 //! did the position survive, what did the trader keep, and what extra loss did the venue absorb.
 //!
+//! [`venue`] goes further: it simulates the venue's whole liquidation waterfall (the book, the backstop,
+//! auto-deleveraging) on a book of positions, and sizes the backstop a weekend shock needs.
+//!
 //! The crate has no dependencies and no I/O. Times are milliseconds since the Unix epoch, UTC.
 //!
 //! ```
@@ -38,6 +41,7 @@ mod replay;
 mod rule;
 mod summary;
 mod types;
+pub mod venue;
 
 pub use outcome::{Fate, Outcome, score};
 pub use price::PriceSeries;

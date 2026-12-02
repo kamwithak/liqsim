@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use liqsim_core::{Fate, Liquidation, Outcome, Rule, Summary};
 
 /// USD, in millions or thousands so that a small venue cost still shows.
-fn usd(v: f64) -> String {
+pub fn usd(v: f64) -> String {
     let sign = if v < 0.0 { "-" } else { "" };
     let a = v.abs();
     if a >= 1e6 {

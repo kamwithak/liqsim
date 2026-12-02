@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc bd9fb07c0b999c08adfd55c57e6f0a61a9d1989140e53fdc789499a6375ffb44 # shrinks to p = VenueParams { maintenance_rate: 0.25, backstop_trigger: 0.6666666666666666, partial: None, max_slippage_bps: 100.0, liquidation_fee_rate: 0.0, trigger: TriggerPolicy { guard_steps: 0, band: None }, backstop: BackstopParams { enabled: true, capital: 0.0, max_inventory_usd: inf, unwind_participation: 0.25, unwind_max_bps: 50.0, unwind_when_closed: false }, adl: false, book_open: DepthProfile { points: [(10.0, 6209.573333963508), (100.0, 31047.86666981754)] }, book_closed: DepthProfile { points: [(10.0, 1862.8720001890524), (100.0, 9314.360000945262)] } }, positions = [PositionSpec { account: "t0", size: -169.03034610443896, entry: 114.58474099264953, collateral: 869.5586844112983 }, PositionSpec { account: "t1", size: -138.5432816155624, entry: 80.0, collateral: 473.6834109167226 }], ticks = [Tick { time: 0, mark: 119.51396487604211, closed: true }]

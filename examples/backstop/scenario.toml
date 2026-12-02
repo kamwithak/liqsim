@@ -1,0 +1,53 @@
+# A stock perp on a venue about to launch: what a weekend gap does to its liquidation waterfall.
+#
+#   liqsim venue  --scenario examples/backstop/scenario.toml
+#   liqsim stress --scenario examples/backstop/scenario.toml
+#
+# Every number below is an assumption to replace with the venue's own, except the depth, which is measured.
+
+[market]
+mark = 100.0
+max_leverage = 20          # maintenance margin is half the initial margin at this: 2.5%
+
+[liquidation]
+backstop_trigger = 0.6667  # the backstop takes over below two thirds of maintenance (Hyperliquid's documented rule)
+max_slippage_bps = 100     # liquidation orders fill no further than this from the mark
+fee_rate = 0.0             # liquidation fee on book fills, paid to the backstop
+partial_above_usd = 100000 # positions above this go to the book in slices...
+partial_fraction = 0.2     # ...of this share per step
+
+[closed_hours]             # rules while the underlying is shut; a bankrupt position is liquidated regardless
+guard_steps = 0            # steps under maintenance before a liquidation goes through
+# band = 0.10              # maintenance tested at the mark clamped to ±10% of the close
+
+[backstop]
+capital_usd = 50000
+# max_inventory_usd = 2000000   # unlimited when left out
+unwind_participation = 0.25     # share of the depth within unwind_max_bps it takes per step
+unwind_max_bps = 50
+unwind_when_closed = false      # hold what it takes until the underlying reopens
+
+[adl]
+enabled = true
+
+[depth]
+# One side of the book, cumulative USD within N bps of the mid: the median of 130 Hyperliquid US stock perps,
+# recorded every minute on Dec 1-2 2026. "closed" is weeknight hours; weekend depth is likely thinner.
+source = "median Hyperliquid US stock perp, one side, Dec 1-2 2026 (closed = weeknight hours)"
+open = [[10, 23800], [25, 45800], [50, 188400], [100, 331800]]
+closed = [[10, 14300], [25, 28200], [50, 96900], [100, 204100]]
+
+[book]
+# A synthetic book; or positions = "positions.csv" with account,size,entry,collateral.
+open_interest_usd = 5000000     # each side
+accounts_per_side = 300         # sizes fall off as 1/rank
+leverage = [[2, 0.30], [5, 0.30], [10, 0.25], [20, 0.15]]   # (leverage, share of accounts)
+entry_spread = 0.01             # entries spread across ±1% of the mark
+
+[shock]
+move = -0.20               # close to reopen
+during_closure = 0.5       # half of it while shut, half as the gap at the reopen
+step_minutes = 5
+hours_open_before = 1
+hours_closed = 65.5        # Friday 4pm to Monday 9:30
+hours_open_after = 1

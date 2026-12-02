@@ -3,6 +3,8 @@
 
 mod input;
 mod report;
+mod scenario;
+mod venue;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,6 +24,10 @@ struct Cli {
 enum Command {
     /// Replay liquidations under one or more rules and summarise each.
     Replay(ReplayArgs),
+    /// Run a venue's liquidation waterfall (book, backstop, ADL) through one shock.
+    Venue(venue::VenueArgs),
+    /// Run several shocks and find, for each, the backstop that keeps it from reaching ADL.
+    Stress(venue::StressArgs),
 }
 
 #[derive(Parser)]
@@ -56,6 +62,8 @@ struct ReplayArgs {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Replay(args) => run(&args),
+        Command::Venue(args) => venue::venue(&args),
+        Command::Stress(args) => venue::stress(&args),
     }
 }
 

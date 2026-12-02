@@ -1,185 +1,134 @@
 # liqsim
 
-A liquidation-engine simulator for perp venues whose underlying market closes.
+Simulates how a perp venue liquidates positions while the underlying market is closed.
 
-Stock perps trade all weekend; the stocks don't. From Friday's close to Monday's premarket the venue's own
-book is the only price there is, liquidations fire on it, and on Monday the real price arrives as a gap.
-liqsim does two things with that:
+Stock perps trade all weekend. The stocks don't. Over the weekend the perp moves on its own thin order book,
+and on Monday the real price arrives as a gap. liqsim answers two questions about that:
 
-- **`stress` and `venue`** run a venue's whole liquidation waterfall (the book, then the backstop, then
-  auto-deleveraging) through a weekend shock, and find the backstop capital each shock needs before it
-  reaches ADL. This is for a venue sizing its backstop before launch.
-- **`replay`** takes liquidations that actually happened and replays each one under a rule the venue could
-  have run while the stock was shut. On Hyperliquid's US stock perps it found that two simple rules would
-  have spared three quarters of the weekend liquidations at prices the stock never traded at.
-
-## Before launch: how big a backstop?
-
-`liqsim stress` on the example scenario: a stock perp with $5M of open interest a side and 20x maximum
-leverage, 600 accounts, the depth of the median Hyperliquid stock perp, a $50k backstop, and a weekend that
-moves the price half the way while the stock is shut and gaps the rest at the reopen.
-
-```
-    move  accounts  liquidated   book  backstop    ADL  forced   deficit  deleveraged  ADL haircut  bad debt      backstop needed
-     -5%        45     $626.4k    12%       88%     0%      0%        $1            0           $0        $0      $1 (0.0% of OI)
-    -10%       120      $1.70M    32%       68%     0%      0%     $3.0k            0           $0        $0   $3.0k (0.1% of OI)
-    -15%       120      $1.65M    44%       56%     0%      0%    $46.7k            0           $0        $0  $46.7k (0.9% of OI)
-    -20%       210      $2.60M    59%       41%     0%      0%    $16.0k            0           $0        $0  $16.0k (0.3% of OI)
-    -30%       210      $2.50M    69%       14%    17%      0%   $106.9k           87       $57.8k        $0 $106.9k (2.2% of OI)
-```
-
-The *deficit* is equity already below zero when a position is liquidated: someone has to absorb it, and the
-backstop needed is the least capital that absorbs it without passing any to ADL. Two things stand out:
-
-- **The worst weekend is not the biggest one.** A 15% move needs nearly three times the backstop of a 20%
-  move. At 20%, the weekend drift alone takes the 10x positions past their liquidation price while the book
-  can still close them. At 15%, the drift ends just short of it, and Monday's gap takes all 45 of them
-  straight through bankruptcy at once. Where leverage sits at the reopen matters more than how far the price
-  moves.
-- **Past the backstop, profitable traders pay.** At 30% the $50k backstop runs dry and ADL closes 11
-  bankrupt accounts against 87 profitable ones, at the bankrupt accounts' bankruptcy price: $57.8k taken from
-  traders who did nothing wrong. $107k of backstop would have kept them whole.
-
-Every number in the scenario except the depth is an assumption. Replace them with the venue's own: leverage
-limits, the leverage mix of its book (or its actual positions as a CSV), its depth, its backstop rules.
+1. How much backstop capital does a venue need? `liqsim stress` runs weekend shocks through the venue's
+   liquidation process and finds the smallest backstop that avoids auto-deleveraging.
+2. Would a different rule have helped? `liqsim replay` re-runs liquidations that really happened under a
+   rule the venue could use while the market is closed.
 
 ```sh
 cargo run --release -- stress --scenario examples/backstop/scenario.toml
-cargo run --release -- venue  --scenario examples/backstop/scenario.toml --move=-0.3 --events events.csv
 ```
 
-### The waterfall
+## Sizing a backstop
 
-Each step, every position under maintenance margin is liquidated, most distressed first:
+The example is a stock perp with $5M of open interest on each side, 20x maximum leverage, a $50k backstop,
+and the order-book depth of a typical Hyperliquid stock perp. Half of each move happens over the weekend and
+the rest is Monday's gap.
 
-1. **Book.** The position is closed into resting depth, in slices if it is large. Fills walk down the depth
-   curve, and depth one liquidation takes is gone for the next in the same step. A fill past the trader's
-   bankruptcy price is paid by the backstop, acting as the insurance fund.
-2. **Backstop.** Once equity is below two thirds of maintenance margin (Hyperliquid's documented rule), or the
-   book could not fill, the backstop takes the position over with whatever equity is left, if that keeps it
-   within its inventory cap and solvent. It unwinds into the book, at the open or straight away.
-3. **ADL.** A bankrupt position the backstop cannot take is closed against opposite traders at its bankruptcy
-   price, ranked by profit × leverage (the ranking Binance and Bybit publish). No counterparty is taken below
-   zero equity.
-4. **Last resort.** What is left goes to the backstop anyway. If that sinks it, the shortfall is bad debt.
+| Weekend move | Accounts liquidated | Deficit | Backstop needed |
+|---|---:|---:|---:|
+| −5% | 45 | $1 | $1 |
+| −10% | 120 | $3.0k | $3.0k |
+| −15% | 120 | $46.7k | $46.7k |
+| −20% | 210 | $16.0k | $16.0k |
+| −30% | 210 | $106.9k | $106.9k |
 
-While the underlying is shut a guard or a band (below) can delay step 1. A position whose equity is gone is
-liquidated at once whatever they say: the delay only ever covers the margin a trader still has.
+The deficit is how far below zero positions were when they were liquidated. Someone has to cover it, so the
+backstop needed is the same number.
 
-What always holds, checked on hundreds of thousands of random books, paths and settings: money is neither
-created nor destroyed, longs always equal shorts, no trader ends a step below zero, ADL never makes a
-counterparty insolvent, the same inputs give the same run, and a backstop big enough to keep a shock from ADL
-stays big enough with more capital.
+A 15% move needs more backstop than a 20% one. At 20%, the weekend drift pushes the 10x positions past their
+liquidation price while there is still margin to close them in the book. At 15%, the drift stops just short,
+and Monday's gap takes 45 of them through bankruptcy at once.
 
-## What happened on Hyperliquid: `replay`
+At −30% the $50k backstop runs out. Auto-deleveraging then closes 11 bankrupt accounts against 87 profitable
+ones, which lose $57.8k between them.
 
-On Hyperliquid's US stock perps between Sep 1 and Nov 30 2026, **48% of the weekend liquidation dollars that
-could be tested hit at prices the stock never traded at** between Friday's close and 10:30 Monday.
-
-Every weekend and holiday liquidation on the US stock perps of trade.xyz, Paragon and Entropy (Hyperliquid
-HIP-3) was replayed on hourly candles: 5,669 liquidations, $50.1M of notional. *Unreached* means the stock
-itself never traded at the liquidation's trigger, judged against its pre- and post-market prices from
-Friday's close to 10:30 Monday ($21.6M); *reached* means it did ($23.3M). The other $5.2M are index perps,
-which have no closed-hours index price to test against.
-
-| Rule | Unreached spared | Reached spared | Traders keep | Extra venue loss |
-|---|---:|---:|---:|---:|
-| guard 60 min | 51% | 4% | $869k | ≈ $0 (worst single: $2) |
-| band 10% | 25% | 0% | $435k | $41 (worst single: $29) |
-| **guard 60 min + band 10%** | **76%** | **5%** | **$1.35M** | **≈ $0 (worst single: $29)** |
-
-On 15-minute candles, which reach back to the Oct 19 weekend ($36.9M), a 30-minute guard with a 10% band
-spares 72% of the unreached liquidations and none of the reached ones. The data behind this table is not in
-the repository, since the providers' terms bar redistributing it; the engine reproduces it exactly from the
-same inputs.
-
-### The two rules
-
-Both apply only while the underlying is shut, and stop when it trades again (for US stocks, 4:00 New York
-premarket).
-
-- **Guard.** Liquidate only once the price has stayed past the trigger for N minutes. A wick that comes back
-  inside the window liquidates no one.
-- **Band.** The price that triggers liquidations cannot leave ±b of the perp's own price at the close. A
-  liquidation whose trigger lies outside the band waits for the underlying to open.
-
-They catch different failures. The guard catches spikes on a thin book. The band catches drift: on the Nov 16
-weekend MSTR's perp sat past its longs' triggers for hours, following bitcoin, while the stock never went
-there. No guard helps with that; a 10% band spares about $5M of it.
+Every input except the depth is an assumption. Put in your own in
+[`scenario.toml`](examples/backstop/scenario.toml), or pass your real positions as a CSV. To see every
+liquidation in one shock:
 
 ```sh
-cargo run --release -- replay \
-  --events examples/weekend/events.csv \
-  --candles examples/weekend/candles.csv \
-  --markets examples/weekend/markets.csv \
-  --rule baseline --rule guard:30 --rule band:0.10 --rule guard:30+band:0.10
+cargo run --release -- venue --scenario examples/backstop/scenario.toml --move=-0.3 --events events.csv
 ```
 
-The example is a made-up weekend with three perps, written by
-[`examples/weekend/generate.py`](examples/weekend/generate.py): `WICK` dips for one candle (the guard spares
-it), `DRIFT` drifts 13% and comes back (the band spares it), and `REAL` falls on news and opens lower (both
-still liquidate it, and the band's delay costs the venue $7.9k).
+## How liquidation works
 
-## What it rests on
+A position below maintenance margin goes through these steps in order:
 
-- **Maintenance margin** is half the initial margin at the market's maximum leverage, Hyperliquid's rule for
-  its own perps. A venue can set its own; the deficit depends on it.
-- **The mark is an input.** Liquidations move fills, not the mark: there is no feedback from forced selling
-  to the price in this version, so a cascade's effect on the mark is not modelled. Funding is not modelled.
-- **Margin is isolated.** Each position stands alone; cross-margined accounts are not modelled yet.
-- **Depth.** The example's depth is the median of 130 Hyperliquid US stock perps, one side, recorded every
-  minute on Dec 1–2 2026. Its closed-hours profile is weeknight hours; weekend books are likely thinner, which
-  would push more to the backstop.
-- **The synthetic book** spreads open interest over accounts by 1/rank and deals the leverage mix across
-  them. A venue's real positions are better: pass them as `positions.csv` (`account,size,entry,collateral`).
-- **Replay** checks the trigger on candle closes, so a cross that reverses inside one candle is not seen, and
-  uses candle prices where the venue would use its mark (a median 0.5–1.1% apart at the moment of each
-  liquidation). A band holds positions that should go: on the weekends with liquidations the median stock
-  moved 3.4%, and 11% moved more than 10%.
+1. Order book. The position is sold into the book, in slices if it is large. If a fill lands past the
+   position's bankruptcy price, the backstop pays the difference.
+2. Backstop. Below two thirds of maintenance margin (Hyperliquid's rule), or if the book can't take it, the
+   backstop takes the position over, if it has the room and the capital.
+3. Auto-deleveraging (ADL). Otherwise the position is closed against the most profitable traders on the
+   other side, at its bankruptcy price.
+4. Forced. Anything left goes to the backstop anyway. If that puts it below zero, the shortfall is bad debt.
 
-[`docs/model.md`](docs/model.md) defines every step precisely.
+The tests check, across hundreds of thousands of random cases, that money is never created or lost, no trader
+ends below zero, and the same inputs always give the same result. [`docs/model.md`](docs/model.md) has the
+exact rules.
+
+## Replaying real liquidations
+
+On Hyperliquid's US stock perps (trade.xyz, Paragon and Entropy) from September to November 2026, 48% of
+the weekend liquidation dollars we could check happened at prices the stock never traded at between Friday's
+close and 10:30 on Monday.
+
+`liqsim replay` re-ran all 5,669 weekend liquidations ($50.1M) under two rules for when the market is closed:
+
+- Guard: only liquidate if the price stays past the liquidation price for N minutes.
+- Band: the price used for liquidations can't move more than a set percentage from Friday's close.
+
+| Rule | Avoided, stock never reached the price | Avoided, stock did reach it | Extra loss for the venue |
+|---|---:|---:|---:|
+| Guard, 60 min | 51% | 4% | ~$0 |
+| Band, 10% | 25% | 0% | $41 |
+| Both | 76% | 5% | ~$0 |
+
+The guard catches short spikes. The band catches slow drifts, like MSTR's perp following bitcoin on the
+Nov 16 weekend while the stock stayed put. Both rules stop when the stock's premarket opens.
+
+The data isn't included because the providers' terms don't allow it, but the engine reproduces these numbers
+exactly. To try `replay` on a small made-up weekend:
+
+```sh
+cargo run --release -- replay --events examples/weekend/events.csv --candles examples/weekend/candles.csv \
+  --markets examples/weekend/markets.csv --rule guard:30 --rule band:0.10 --rule guard:30+band:0.10
+```
+
+## Assumptions
+
+- Maintenance margin is half the initial margin at maximum leverage, as on Hyperliquid.
+- Forced selling doesn't move the price. Funding isn't modelled. Each position has its own margin; there is no
+  cross-margining yet.
+- Depth is the median of 130 Hyperliquid stock perps, recorded every minute on Dec 1–2, 2026. The closed-hours
+  figures are from weeknights. Weekend books are probably thinner, which would push more onto the backstop.
+- `replay` uses candle prices in place of the venue's mark price. They were 0.5–1.1% apart when
+  liquidations happened.
 
 ## Inputs
 
-**A venue scenario** is one TOML file; [`examples/backstop/scenario.toml`](examples/backstop/scenario.toml)
-documents every key. It sets the market (mark, maximum leverage), the liquidation engine (backstop trigger,
-slippage cap, fee, slicing), closed-hours rules (guard, band), the backstop (capital, inventory cap, unwind),
-ADL on or off, depth while open and shut, the book (a positions CSV, or open interest, accounts and a leverage
-mix), and the shock (size, the share of it while shut, the length of the closure) or a mark path CSV
-(`time,mark,closed`).
+`stress` and `venue` take one TOML file. [`examples/backstop/scenario.toml`](examples/backstop/scenario.toml)
+explains every field.
 
-**Replay** takes three CSVs, times in RFC 3339 UTC:
+`replay` takes three CSV files, with times like `2026-11-14T22:12:21Z`:
 
-| File | Columns |
-|---|---|
-| `events.csv` | `market,time,side,size,notional,trigger,fill,shut,resume,end,verdict`: one row per liquidation; `trigger` is the mark that fired it, `shut`/`resume`/`end` the closure, `verdict` `reached`, `unreached` or empty |
-| `candles.csv` | `market,interval,open_time,close`; Hyperliquid's `candleSnapshot` serves the last 5,000 per interval without a key |
-| `markets.csv` | `market,max_leverage`; a missing market takes `--default-leverage` (10) |
+- `events.csv`: `market,time,side,size,notional,trigger,fill,shut,resume,end,verdict`. `trigger` is the price
+  that set off the liquidation. `shut`, `resume` and `end` are when the market closed, when it reopens, and
+  when to stop. `verdict` is `reached`, `unreached` or empty.
+- `candles.csv`: `market,interval,open_time,close`.
+- `markets.csv`: `market,max_leverage`.
 
-## Layout
-
-| Crate | What it is |
-|---|---|
-| [`liqsim-core`](crates/liqsim-core) | The engine, with no dependencies and no I/O. `venue` is the waterfall and the stress tools; the crate root is the replay. |
-| [`liqsim-cli`](crates/liqsim-cli) | The `liqsim` binary: `stress`, `venue` and `replay`. |
+## Development
 
 ```sh
-cargo test                                   # unit, scenario, end-to-end and property tests
-PROPTEST_CASES=100000 cargo test --release   # a longer property search
+cargo test
 cargo clippy --all-targets -- -D warnings
+PROPTEST_CASES=100000 cargo test --release   # longer random testing
 ```
 
-## Roadmap
+`liqsim-core` is the engine, with no dependencies. `liqsim-cli` is the `liqsim` command.
 
-- **Calibration.** Fit the book's leverage mix to a venue's real open interest and its recorded liquidations,
-  so a stress run starts from the book the venue actually has.
-- **Price impact and cross margin.** Let forced selling move the mark, and margin accounts across markets.
-- **Fetchers** for Hyperliquid candles, leverage and open interest, which are public, and for liquidations
-  with your own data-provider key.
-- **A risk agent with hard limits.** An agent that watches positions and proposes changes (a guard, a band, a
-  weekend margin step-up, a backstop top-up), behind a policy layer in Rust it cannot override: no
-  liquidation delayed past bankruptcy, bounded margin changes, a rate limit. Scored against the static rules
-  on every closure.
+## Next
+
+- Fit the book to a venue's real open interest and past liquidations.
+- Let forced selling move the price, and add cross-margining.
+- Fetch Hyperliquid data directly.
+- An agent that proposes changes, such as a guard or a backstop top-up, within limits it can't override.
 
 ## License
 

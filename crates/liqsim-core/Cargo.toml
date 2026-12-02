@@ -1,0 +1,17 @@
+[package]
+name = "liqsim-core"
+description = "Replay perp liquidations under the rules a venue could run while the underlying market is shut."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

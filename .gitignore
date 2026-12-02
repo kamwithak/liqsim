@@ -1,0 +1,7 @@
+/target
+# Real market data never enters this repository: providers' terms bar redistributing it.
+/data/
+*.parquet
+.env
+.env.*
+.DS_Store

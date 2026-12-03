@@ -5,8 +5,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
-use liqsim_core::{Liquidation, Millis, PriceSeries, Side, Verdict, Window};
+use liqsim_core::Millis;
+use liqsim_core::replay::{Liquidation, PriceSeries, Side, Verdict, Window};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 /// "15m" → 900 000.
 pub fn interval_millis(s: &str) -> Result<Millis> {
@@ -66,9 +68,8 @@ struct EventRow {
 
 pub fn events(path: &Path) -> Result<Vec<Liquidation>> {
     let mut out = Vec::new();
-    for (i, row) in reader(path)?.deserialize::<EventRow>().enumerate() {
+    for (i, r) in read_csv::<EventRow>(path)?.into_iter().enumerate() {
         let line = i + 2;
-        let r = row.with_context(|| format!("{}:{line}", path.display()))?;
         let side = match r.side.trim().to_ascii_lowercase().as_str() {
             "long" | "1" => Side::Long,
             "short" | "-1" => Side::Short,
@@ -135,8 +136,7 @@ struct CandleRow {
 
 pub fn candles(path: &Path, interval: &str, step: Millis) -> Result<HashMap<String, PriceSeries>> {
     let mut by_market: HashMap<String, Vec<(Millis, f64)>> = HashMap::new();
-    for (i, row) in reader(path)?.deserialize::<CandleRow>().enumerate() {
-        let r = row.with_context(|| format!("{}:{}", path.display(), i + 2))?;
+    for (i, r) in read_csv::<CandleRow>(path)?.into_iter().enumerate() {
         if r.interval == interval {
             let t = parse_time(&r.open_time)
                 .with_context(|| format!("{}:{}", path.display(), i + 2))?;
@@ -160,8 +160,7 @@ struct MarketRow {
 
 pub fn markets(path: &Path) -> Result<HashMap<String, f64>> {
     let mut out = HashMap::new();
-    for (i, row) in reader(path)?.deserialize::<MarketRow>().enumerate() {
-        let r = row.with_context(|| format!("{}:{}", path.display(), i + 2))?;
+    for (i, r) in read_csv::<MarketRow>(path)?.into_iter().enumerate() {
         if r.max_leverage.is_nan() || r.max_leverage < 1.0 {
             bail!(
                 "{}:{}: max_leverage must be at least 1",
@@ -174,9 +173,15 @@ pub fn markets(path: &Path) -> Result<HashMap<String, f64>> {
     Ok(out)
 }
 
-fn reader(path: &Path) -> Result<csv::Reader<std::fs::File>> {
-    csv::ReaderBuilder::new()
+/// Every row of a CSV with a header, trimmed. A row that does not parse names its file and line.
+pub fn read_csv<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
+    let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
         .from_path(path)
-        .with_context(|| format!("opening {}", path.display()))
+        .with_context(|| format!("opening {}", path.display()))?;
+    reader
+        .deserialize()
+        .enumerate()
+        .map(|(i, row)| row.with_context(|| format!("{}:{}", path.display(), i + 2)))
+        .collect()
 }

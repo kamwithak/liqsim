@@ -1,51 +1,53 @@
-//! A venue scenario in TOML: the market, its liquidation engine, its book of positions and a shock.
-//! `examples/backstop/scenario.toml` documents every key.
+//! A venue scenario in TOML: the market, its liquidation engine and backstop, its book of positions, and
+//! a shock. `examples/backstop/scenario.toml` explains every field.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
 use liqsim_core::venue::{
-    BackstopParams, BookSpec, DepthProfile, Partial, PositionSpec, Shock, Tick, TriggerPolicy,
-    VenueParams, synthetic_book, weekend_path,
+    Backstop, BookSpec, DepthProfile, InsuranceFund, NoBackstop, Partial, PositionSpec, Shock,
+    Tick, TriggerPolicy, Vault, VenueParams, synthetic_book, weekend_path,
 };
 use serde::Deserialize;
 
-use crate::input::parse_time;
+use crate::input::{parse_time, read_csv};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
-    pub market: Market,
+    market: Market,
     #[serde(default)]
-    pub liquidation: Liquidation,
+    liquidation: Liquidation,
     #[serde(default)]
-    pub closed_hours: ClosedHours,
-    pub backstop: Backstop,
+    closed_hours: ClosedHours,
+    backstop: BackstopConfig,
     #[serde(default)]
-    pub adl: Adl,
-    pub depth: Depth,
-    pub book: Book,
-    pub shock: Option<ShockSpec>,
-    pub path: Option<PathBuf>,
+    adl: Adl,
+    depth: Depth,
+    book: Book,
+    shock: Option<ShockConfig>,
+    path: Option<PathBuf>,
     #[serde(skip)]
     dir: PathBuf,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Market {
-    pub mark: f64,
-    pub max_leverage: f64,
+struct Market {
+    mark: f64,
+    max_leverage: f64,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, default)]
-pub struct Liquidation {
-    pub backstop_trigger: f64,
-    pub max_slippage_bps: f64,
-    pub fee_rate: f64,
-    pub partial_above_usd: Option<f64>,
-    pub partial_fraction: Option<f64>,
+struct Liquidation {
+    backstop_trigger: f64,
+    max_slippage_bps: f64,
+    fee_rate: f64,
+    partial_above_usd: Option<f64>,
+    partial_fraction: Option<f64>,
 }
 
 impl Default for Liquidation {
@@ -62,40 +64,72 @@ impl Default for Liquidation {
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
-pub struct ClosedHours {
-    pub guard_steps: u32,
-    pub band: Option<f64>,
+struct ClosedHours {
+    guard_steps: u32,
+    band: Option<f64>,
+}
+
+/// The backstop designs the CLI knows. A venue with another design implements
+/// `liqsim_core::venue::Backstop` in Rust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kind {
+    /// Takes positions over and unwinds them into the book (Hyperliquid's liquidator vault).
+    Vault,
+    /// Pays shortfalls past bankruptcy, never holds a position (Binance, Bybit).
+    InsuranceFund,
+    /// Nothing: what the book cannot close goes to ADL.
+    None,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Backstop {
-    pub capital_usd: f64,
-    #[serde(default = "yes")]
-    pub enabled: bool,
-    pub max_inventory_usd: Option<f64>,
-    #[serde(default = "quarter")]
-    pub unwind_participation: f64,
-    #[serde(default = "fifty")]
-    pub unwind_max_bps: f64,
+struct BackstopConfig {
+    kind: Kind,
     #[serde(default)]
-    pub unwind_when_closed: bool,
+    capital_usd: f64,
+    // Vault only.
+    max_inventory_usd: Option<f64>,
+    unwind_participation: Option<f64>,
+    unwind_max_bps: Option<f64>,
+    unwind_when_closed: Option<bool>,
 }
 
-fn yes() -> bool {
-    true
-}
-fn quarter() -> f64 {
-    0.25
-}
-fn fifty() -> f64 {
-    50.0
+impl BackstopConfig {
+    /// The policy for `kind`. The vault's settings apply only to a vault; another kind given on the
+    /// command line drops them.
+    fn policy(&self, kind: Kind) -> Result<Arc<dyn Backstop>> {
+        let vault_settings = self.max_inventory_usd.is_some()
+            || self.unwind_participation.is_some()
+            || self.unwind_max_bps.is_some()
+            || self.unwind_when_closed.is_some();
+        if self.kind != Kind::Vault && vault_settings {
+            bail!(
+                "[backstop] max_inventory_usd and the unwind settings apply only to kind = \"vault\""
+            );
+        }
+        Ok(match kind {
+            Kind::Vault => {
+                let d = Vault::default();
+                Arc::new(Vault {
+                    max_inventory_usd: self.max_inventory_usd.unwrap_or(d.max_inventory_usd),
+                    unwind_participation: self
+                        .unwind_participation
+                        .unwrap_or(d.unwind_participation),
+                    unwind_max_bps: self.unwind_max_bps.unwrap_or(d.unwind_max_bps),
+                    unwind_when_closed: self.unwind_when_closed.unwrap_or(d.unwind_when_closed),
+                })
+            }
+            Kind::InsuranceFund => Arc::new(InsuranceFund),
+            Kind::None => Arc::new(NoBackstop),
+        })
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Adl {
-    pub enabled: bool,
+struct Adl {
+    enabled: bool,
 }
 
 impl Default for Adl {
@@ -106,37 +140,80 @@ impl Default for Adl {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Depth {
-    pub open: Vec<(f64, f64)>,
-    pub closed: Vec<(f64, f64)>,
-    pub source: Option<String>,
+struct Depth {
+    open: Vec<(f64, f64)>,
+    closed: Vec<(f64, f64)>,
+    source: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Book {
-    pub positions: Option<PathBuf>,
-    pub open_interest_usd: Option<f64>,
-    pub accounts_per_side: Option<usize>,
-    pub leverage: Option<Vec<(f64, f64)>>,
-    #[serde(default = "one_pct")]
-    pub entry_spread: f64,
+struct Book {
+    positions: Option<PathBuf>,
+    open_interest_usd: Option<f64>,
+    accounts_per_side: Option<usize>,
+    leverage: Option<Vec<(f64, f64)>>,
+    #[serde(default = "one_percent")]
+    entry_spread: f64,
 }
 
-fn one_pct() -> f64 {
+fn one_percent() -> f64 {
     0.01
 }
 
 #[derive(Deserialize, Clone, Copy)]
 #[serde(deny_unknown_fields)]
-pub struct ShockSpec {
+struct ShockConfig {
     #[serde(rename = "move")]
-    pub total_move: f64,
-    pub during_closure: f64,
-    pub step_minutes: f64,
-    pub hours_open_before: f64,
-    pub hours_closed: f64,
-    pub hours_open_after: f64,
+    total_move: f64,
+    during_closure: f64,
+    step_minutes: f64,
+    hours_open_before: f64,
+    hours_closed: f64,
+    hours_open_after: f64,
+}
+
+impl ShockConfig {
+    fn build(self) -> Result<Shock> {
+        // Each test is false for NaN, so NaN is refused.
+        let hours = [
+            self.hours_open_before,
+            self.hours_closed,
+            self.hours_open_after,
+        ];
+        let positive = |x: f64| x > 0.0;
+        let non_negative = |x: f64| x >= 0.0;
+        if !positive(self.step_minutes) || !hours.into_iter().all(non_negative) {
+            bail!("[shock] needs a positive step_minutes and non-negative hours");
+        }
+        if !positive(self.total_move + 1.0) || !(0.0..=1.0).contains(&self.during_closure) {
+            bail!("[shock] needs move above -1 and during_closure in [0, 1]");
+        }
+        let steps = |h: f64| (h * 60.0 / self.step_minutes).round() as usize;
+        Ok(Shock {
+            total_move: self.total_move,
+            during_closure: self.during_closure,
+            step: (self.step_minutes * 60_000.0).round() as i64,
+            open_before: steps(self.hours_open_before).max(1),
+            closed: steps(self.hours_closed),
+            open_after: steps(self.hours_open_after).max(1),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct PositionRow {
+    account: String,
+    size: f64,
+    entry: f64,
+    collateral: f64,
+}
+
+#[derive(Deserialize)]
+struct PathRow {
+    time: String,
+    mark: f64,
+    closed: bool,
 }
 
 impl Scenario {
@@ -149,7 +226,16 @@ impl Scenario {
         Ok(s)
     }
 
-    pub fn params(&self) -> Result<VenueParams> {
+    pub fn mark(&self) -> f64 {
+        self.market.mark
+    }
+
+    pub fn depth_source(&self) -> Option<&str> {
+        self.depth.source.as_deref()
+    }
+
+    /// The engine's settings, with the scenario's backstop or `kind` in its place.
+    pub fn params(&self, kind: Option<Kind>) -> Result<VenueParams> {
         let l = &self.liquidation;
         let partial = match (l.partial_above_usd, l.partial_fraction) {
             (Some(above_usd), Some(fraction)) => Some(Partial {
@@ -157,9 +243,8 @@ impl Scenario {
                 fraction,
             }),
             (None, None) => None,
-            _ => bail!("set partial_above_usd and partial_fraction together"),
+            _ => bail!("[liquidation] partial_above_usd and partial_fraction go together"),
         };
-        let b = &self.backstop;
         let p = VenueParams {
             maintenance_rate: 1.0 / (2.0 * self.market.max_leverage),
             backstop_trigger: l.backstop_trigger,
@@ -170,33 +255,38 @@ impl Scenario {
                 guard_steps: self.closed_hours.guard_steps,
                 band: self.closed_hours.band,
             },
-            backstop: BackstopParams {
-                enabled: b.enabled,
-                capital: b.capital_usd,
-                max_inventory_usd: b.max_inventory_usd.unwrap_or(f64::INFINITY),
-                unwind_participation: b.unwind_participation,
-                unwind_max_bps: b.unwind_max_bps,
-                unwind_when_closed: b.unwind_when_closed,
-            },
+            backstop: self.backstop.policy(kind.unwrap_or(self.backstop.kind))?,
+            backstop_capital: self.backstop.capital_usd,
             adl: self.adl.enabled,
-            book_open: DepthProfile::new(self.depth.open.iter().copied()).context("depth.open")?,
+            book_open: DepthProfile::new(self.depth.open.iter().copied())
+                .context("[depth] open")?,
             book_closed: DepthProfile::new(self.depth.closed.iter().copied())
-                .context("depth.closed")?,
+                .context("[depth] closed")?,
         };
         p.validate()?;
         Ok(p)
     }
 
+    /// The book: the positions file if given, otherwise the synthetic book the scenario describes.
     pub fn positions(&self, maintenance_rate: f64) -> Result<Vec<PositionSpec>> {
         let b = &self.book;
         if let Some(file) = &b.positions {
-            return read_positions(&self.dir.join(file));
+            let rows: Vec<PositionRow> = read_csv(&self.dir.join(file))?;
+            return Ok(rows
+                .into_iter()
+                .map(|r| PositionSpec {
+                    account: r.account,
+                    size: r.size,
+                    entry: r.entry,
+                    collateral: r.collateral,
+                })
+                .collect());
         }
         let (Some(open_interest_usd), Some(accounts_per_side), Some(leverage)) =
             (b.open_interest_usd, b.accounts_per_side, b.leverage.clone())
         else {
             bail!(
-                "[book] needs either positions = \"file.csv\" or open_interest_usd, accounts_per_side and leverage"
+                "[book] needs positions = \"file.csv\", or open_interest_usd, accounts_per_side and leverage"
             );
         };
         let spec = BookSpec {
@@ -209,99 +299,36 @@ impl Scenario {
         Ok(synthetic_book(&spec, maintenance_rate)?)
     }
 
-    /// The mark path: the `path` file if given, otherwise the shock, with its move replaced if `total_move` is set.
-    pub fn ticks(&self, total_move: Option<f64>) -> Result<Vec<Tick>> {
-        if total_move.is_none()
-            && let Some(file) = &self.path
-        {
-            return read_path(&self.dir.join(file));
+    /// The scenario's shock with its move replaced by `total_move` if given. `None` when the scenario
+    /// replays a path file instead and no move is given.
+    pub fn shock(&self, total_move: Option<f64>) -> Result<Option<Shock>> {
+        if total_move.is_none() && self.path.is_some() {
+            return Ok(None);
         }
-        let Some(mut s) = self.shock else {
+        let Some(mut config) = self.shock else {
             bail!("the scenario needs a [shock] or a path file")
         };
         if let Some(m) = total_move {
-            s.total_move = m;
+            config.total_move = m;
         }
-        Ok(weekend_path(self.market.mark, &shock(&s)?))
+        config.build().map(Some)
     }
 
-    pub fn shock_spec(&self) -> Option<ShockSpec> {
-        self.shock
+    /// The mark path: the shock's, or the path file's.
+    pub fn ticks(&self, total_move: Option<f64>) -> Result<Vec<Tick>> {
+        match (self.shock(total_move)?, &self.path) {
+            (Some(shock), _) => Ok(weekend_path(self.market.mark, &shock)),
+            (None, Some(file)) => read_csv::<PathRow>(&self.dir.join(file))?
+                .into_iter()
+                .map(|r| {
+                    Ok(Tick {
+                        time: parse_time(&r.time)?,
+                        mark: r.mark,
+                        closed: r.closed,
+                    })
+                })
+                .collect(),
+            (None, None) => bail!("the scenario needs a [shock] or a path file"),
+        }
     }
-
-    pub fn depth_source(&self) -> Option<&str> {
-        self.depth.source.as_deref()
-    }
-}
-
-pub fn shock(s: &ShockSpec) -> Result<Shock> {
-    let hours = [s.hours_open_before, s.hours_closed, s.hours_open_after];
-    if s.step_minutes.is_nan()
-        || s.step_minutes <= 0.0
-        || hours.iter().any(|h| h.is_nan() || *h < 0.0)
-    {
-        bail!("[shock] needs a positive step and non-negative hours");
-    }
-    if s.total_move.is_nan() || s.total_move <= -1.0 || !(0.0..=1.0).contains(&s.during_closure) {
-        bail!("[shock] move must be above -100% and during_closure in [0, 1]");
-    }
-    let n = |h: f64| (h * 60.0 / s.step_minutes).round() as usize;
-    Ok(Shock {
-        total_move: s.total_move,
-        during_closure: s.during_closure,
-        step: (s.step_minutes * 60_000.0).round() as i64,
-        open_before: n(s.hours_open_before).max(1),
-        closed: n(s.hours_closed),
-        open_after: n(s.hours_open_after).max(1),
-    })
-}
-
-#[derive(Deserialize)]
-struct PositionRow {
-    account: String,
-    size: f64,
-    entry: f64,
-    collateral: f64,
-}
-
-fn read_positions(path: &Path) -> Result<Vec<PositionSpec>> {
-    let mut out = Vec::new();
-    let mut r = csv::ReaderBuilder::new()
-        .trim(csv::Trim::All)
-        .from_path(path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    for (i, row) in r.deserialize::<PositionRow>().enumerate() {
-        let p = row.with_context(|| format!("{}:{}", path.display(), i + 2))?;
-        out.push(PositionSpec {
-            account: p.account,
-            size: p.size,
-            entry: p.entry,
-            collateral: p.collateral,
-        });
-    }
-    Ok(out)
-}
-
-#[derive(Deserialize)]
-struct PathRow {
-    time: String,
-    mark: f64,
-    closed: bool,
-}
-
-fn read_path(path: &Path) -> Result<Vec<Tick>> {
-    let mut out = Vec::new();
-    let mut r = csv::ReaderBuilder::new()
-        .trim(csv::Trim::All)
-        .from_path(path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    for (i, row) in r.deserialize::<PathRow>().enumerate() {
-        let p = row.with_context(|| format!("{}:{}", path.display(), i + 2))?;
-        out.push(Tick {
-            time: parse_time(&p.time)?,
-            mark: p.mark,
-            closed: p.closed,
-        });
-    }
-    Ok(out)
 }

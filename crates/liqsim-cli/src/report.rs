@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use liqsim_core::{Fate, Liquidation, Outcome, Rule, Summary};
+use liqsim_core::replay::{Fate, Liquidation, Outcome, Rule, Summary};
 
 /// USD, in millions or thousands so that a small venue cost still shows.
 pub fn usd(v: f64) -> String {

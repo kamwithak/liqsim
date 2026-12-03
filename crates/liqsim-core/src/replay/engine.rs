@@ -1,6 +1,7 @@
 use std::fmt;
 
-use crate::{Liquidation, Millis, Rule};
+use super::{Liquidation, Rule, Side};
+use crate::Millis;
 
 /// When and at what price a liquidation is executed under a rule, or `None` if the position survives to
 /// the end of the window.
@@ -37,7 +38,7 @@ impl std::error::Error for ReplayError {}
 /// Replay one liquidation under `rule`.
 ///
 /// `path` is the perp's price at each candle close after the liquidation, up to the window's end, as
-/// [`PriceSeries::grid_after`](crate::PriceSeries::grid_after) gives it. `reference` is the perp's price
+/// [`PriceSeries::grid_after`](super::PriceSeries::grid_after) gives it. `reference` is the perp's price
 /// when the underlying closed. `step` is the candle interval in milliseconds.
 ///
 /// The trigger is checked on candle closes, so a cross that reverses inside one candle is not seen: a
@@ -69,8 +70,8 @@ pub fn replay(
             let (lo, hi) = (reference * (1.0 - width), reference * (1.0 + width));
             // The banded price can still reach a trigger inside the band, so that liquidation stands.
             let reachable = match liq.side {
-                crate::Side::Long => liq.trigger >= lo,
-                crate::Side::Short => liq.trigger <= hi,
+                Side::Long => liq.trigger >= lo,
+                Side::Short => liq.trigger <= hi,
             };
             if reachable {
                 return as_happened;

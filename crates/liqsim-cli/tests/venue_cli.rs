@@ -94,3 +94,27 @@ fn events_are_written() {
         assert!(text.contains(kind), "no {kind} event");
     }
 }
+
+#[test]
+fn another_backstop_design_runs_on_the_same_scenario() {
+    let s = scenario();
+    let s = s.to_str().unwrap();
+    let fund = liqsim(&[
+        "stress",
+        "--scenario",
+        s,
+        "--moves=-0.3",
+        "--backstop",
+        "insurance-fund",
+    ]);
+    assert!(fund.contains("Backstop: insurance fund"), "{fund}");
+    assert!(
+        row(&fund, "-30%").contains("none up to"),
+        "no capital clears a 30% gap for a fund:\n{fund}"
+    );
+    let vault = liqsim(&["stress", "--scenario", s, "--moves=-0.3"]);
+    assert!(
+        row(&vault, "-30%").contains("of OI)"),
+        "a vault can:\n{vault}"
+    );
+}

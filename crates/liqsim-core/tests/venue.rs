@@ -5,9 +5,11 @@
 //! about 92.93 (the backstop line), and is bankrupt below 90.
 #![allow(clippy::float_cmp)] // the engine sets closed positions to exactly zero, and these check that
 
+use std::sync::Arc;
+
 use liqsim_core::venue::{
-    DepthProfile, Event, Partial, PositionSpec, Stage, Tick, TriggerPolicy, Venue, VenueParams,
-    simulate,
+    Backstop, DepthProfile, Event, Holdings, InsuranceFund, NoBackstop, Offer, Partial,
+    PositionSpec, Stage, Tick, TriggerPolicy, Vault, Venue, VenueParams, simulate,
 };
 
 fn deep() -> DepthProfile {
@@ -128,9 +130,18 @@ fn without_adl_the_backstop_is_forced_and_the_shortfall_is_bad_debt() {
 }
 
 #[test]
-fn a_backstop_at_its_inventory_cap_passes_to_adl() {
+fn a_vault_at_its_inventory_cap_pays_the_gap_instead_of_holding_it() {
+    // The cap limits what the vault holds, not what it pays: the position closes in the book, insured.
     let mut p = params(1e9);
-    p.backstop.max_inventory_usd = 1_000.0;
+    p.backstop = Arc::new(Vault {
+        max_inventory_usd: 1_000.0,
+        ..Vault::default()
+    });
+    let v = simulate(&p, &pair(), &[open(0, 100.0), open(1, 85.0)]).unwrap();
+    assert_eq!(v.traders()[0].stage, Some(Stage::Book));
+    assert!((500.0..501.0).contains(&paid(&v)), "paid {}", paid(&v));
+    // With nothing to pay from, the same position goes to ADL.
+    p.backstop_capital = 0.0;
     let v = simulate(&p, &pair(), &[open(0, 100.0), open(1, 85.0)]).unwrap();
     assert_eq!(v.traders()[0].stage, Some(Stage::Adl));
 }
@@ -303,4 +314,131 @@ fn bad_inputs_are_refused() {
     }];
     assert!(Venue::new(params(0.0), &bad, 100.0).is_err());
     assert!(simulate(&params(0.0), &pair(), &[]).is_err());
+}
+
+/// A book so steep that closing the whole long at 94.5 fills below its bankruptcy price of 90.
+fn steep() -> DepthProfile {
+    DepthProfile::new([(500.0, 1_000.0), (2_000.0, 20_000.0)]).unwrap()
+}
+
+fn with_backstop(capital: f64, backstop: Arc<dyn Backstop>, book: &DepthProfile) -> VenueParams {
+    let mut p = VenueParams::with_defaults(10.0, capital, book.clone(), book.clone());
+    p.backstop = backstop;
+    p.max_slippage_bps = 2_000.0;
+    p
+}
+
+fn paid(v: &Venue) -> f64 {
+    v.events()
+        .iter()
+        .filter_map(|e| {
+            if let Event::Insurance { usd, .. } = e {
+                Some(*usd)
+            } else {
+                None
+            }
+        })
+        .sum()
+}
+
+#[test]
+fn an_insurance_fund_pays_for_a_close_past_bankruptcy_and_holds_nothing() {
+    let v = simulate(
+        &with_backstop(1_000.0, Arc::new(InsuranceFund), &deep()),
+        &pair(),
+        &[open(0, 100.0), open(1, 85.0)],
+    )
+    .unwrap();
+    assert_eq!(
+        v.traders()[0].stage,
+        Some(Stage::Book),
+        "closed in the book, not taken over"
+    );
+    assert!(
+        (500.0..501.0).contains(&paid(&v)),
+        "the fund paid the 500 past bankruptcy, plus slippage: {}",
+        paid(&v)
+    );
+    assert_eq!(v.backstop().size, 0.0);
+    assert!(
+        close_to(v.traders()[1].equity(85.0), 2_500.0),
+        "the short keeps its whole profit"
+    );
+}
+
+#[test]
+fn an_insurance_fund_that_cannot_pay_passes_to_adl() {
+    let v = simulate(
+        &with_backstop(100.0, Arc::new(InsuranceFund), &deep()),
+        &pair(),
+        &[open(0, 100.0), open(1, 85.0)],
+    )
+    .unwrap();
+    assert_eq!(v.traders()[0].stage, Some(Stage::Adl));
+    assert_eq!(paid(&v), 0.0);
+}
+
+#[test]
+fn with_no_backstop_a_gap_goes_to_adl_whatever_the_capital() {
+    let v = simulate(
+        &with_backstop(1e9, Arc::new(NoBackstop), &deep()),
+        &pair(),
+        &[open(0, 100.0), open(1, 85.0)],
+    )
+    .unwrap();
+    assert_eq!(v.traders()[0].stage, Some(Stage::Adl));
+}
+
+#[test]
+fn the_book_takes_only_what_leaves_a_position_solvent() {
+    // Closing it all would fill past bankruptcy, and nobody covers the gap: the book takes part, and the
+    // rest waits with its margin intact.
+    let v = simulate(
+        &with_backstop(0.0, Arc::new(NoBackstop), &steep()),
+        &pair(),
+        &[open(0, 100.0), open(1, 94.5)],
+    )
+    .unwrap();
+    let t = &v.traders()[0];
+    assert!(t.size > 0.0 && t.size < 100.0, "part filled: {}", t.size);
+    assert!(t.equity(94.5) >= 0.0);
+    assert_eq!((paid(&v), v.summary().adl_notional), (0.0, 0.0));
+}
+
+#[test]
+fn a_venue_can_plug_in_its_own_backstop() {
+    /// Takes positions over only up to a size, and never pays shortfalls.
+    #[derive(Debug)]
+    struct SmallOnly(f64);
+    impl Backstop for SmallOnly {
+        fn describe(&self) -> String {
+            format!("takes positions up to ${}", self.0)
+        }
+        fn take_over(&self, offer: &Offer, h: &Holdings) -> bool {
+            offer.size.abs() * offer.mark <= self.0 && h.equity() + offer.equity >= 0.0
+        }
+    }
+    let gap = [open(0, 100.0), shut(1, 85.0)];
+    let small = simulate(
+        &with_backstop(1_000.0, Arc::new(SmallOnly(10_000.0)), &deep()),
+        &pair(),
+        &gap,
+    )
+    .unwrap();
+    assert_eq!(
+        small.traders()[0].stage,
+        Some(Stage::Backstop),
+        "8,500 of notional is under its limit"
+    );
+    let big = simulate(
+        &with_backstop(1_000.0, Arc::new(SmallOnly(5_000.0)), &deep()),
+        &pair(),
+        &gap,
+    )
+    .unwrap();
+    assert_eq!(
+        big.traders()[0].stage,
+        Some(Stage::Adl),
+        "over its limit, and it pays no shortfalls"
+    );
 }

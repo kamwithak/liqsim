@@ -98,20 +98,38 @@ At each tick `(time, mark, closed)`:
      buys (a short) `fraction` of the position if its notional is above `above_usd`, otherwise all of it,
      into the side of the book it hits, starting after the depth already taken this step and going no further
      than `max_slippage_bps`. The fill is at `m · (1 ∓ avg_bps / 10⁴)`. A fee of `fee_rate` × notional goes to
-     the backstop. If the position is now closed with negative cash, the backstop pays the shortfall
-     (insurance) and the trader ends at zero. If what is left is still healthy above the backstop line, the
-     rest waits for the next step.
-   - **Backstop**, if it is enabled, the combined position stays within `max_inventory_usd` at the mark, and
-     its equity plus the position's stays at or above zero. The position and its cash move to the backstop.
-   - **ADL**, if the position is bankrupt and ADL is on. Opposite-side traders with positive equity are ranked
-     by `r × ℓ` if profitable and `r ÷ ℓ` if not, where `r = q(m − entry) / (|q|·entry)` and `ℓ = |q|·m /
-     equity`; highest first. Each closes against the bankrupt position at its bankruptcy price, as much as both
-     hold, but no more than leaves the counterparty at zero equity.
-   - **Forced**, for anything a bankrupt position still holds: it moves to the backstop past its limits.
-   - A solvent position the backstop cannot take goes to the book whole; the rest waits for the next step, or
-     goes to ADL and forced if the fill left it bankrupt.
-4. The backstop unwinds, unless it is shut and `unwind_when_closed` is off: it trades up to
-   `unwind_participation` of the depth within `unwind_max_bps`, after what liquidations took this step.
+     the backstop. A fill may never leave a position bankrupt: a full close that ends with negative cash goes
+     ahead only if the backstop's policy `covers` the shortfall (it pays it, and the trader ends at zero);
+     otherwise the book takes the largest part that leaves the position solvent, found by bisection, since
+     slippage only grows with size. If what is left is still above the backstop line, the rest waits for the
+     next step.
+   - **Backstop**, if its policy's `take_over` accepts the position, given the position (size, equity, mark)
+     and the backstop's holdings. The position and its cash move to the backstop.
+   - **Book again**, whole, by the same rule. This is where an insurance fund pays for a bankrupt position: the
+     position closes in the book and the fund covers the shortfall, if its policy agrees.
+   - **ADL**, if the position is still open and bankrupt, and ADL is on. Opposite-side traders with positive
+     equity are ranked by `r × ℓ` if profitable and `r ÷ ℓ` if not, where `r = q(m − entry) / (|q|·entry)`
+     and `ℓ = |q|·m / equity`; highest first. Each closes against the bankrupt position at its bankruptcy
+     price, as much as both hold, but no more than leaves the counterparty at zero equity.
+   - **Forced**, for anything a bankrupt position still holds: it moves to the backstop whatever its policy
+     says.
+   - A solvent remainder waits for the next step.
+4. The backstop unwinds as its policy's `unwind` orders: up to a USD amount, no further than a distance
+   from the mark, after the depth liquidations took this step.
+
+### Backstop policies
+
+A policy answers three questions and the engine does the rest: `take_over(offer, holdings)`,
+`covers(shortfall, holdings)` and `unwind(holdings, closed, book)`. The built-in designs:
+
+| Design | take_over | covers | unwind |
+|---|---|---|---|
+| `Vault` | if its inventory stays within `max_inventory_usd` and its equity plus the position's stays at or above zero | if its equity covers the shortfall | `unwind_participation` of the depth within `unwind_max_bps`, while open (or also while shut) |
+| `InsuranceFund` | never | if its equity covers the shortfall | never holds anything |
+| `NoBackstop` | never | never | never holds anything |
+
+A policy cannot move money itself. Transfers, the takeover and the forced last resort are the engine's, so
+conservation holds whatever a policy decides.
 
 ### Results
 

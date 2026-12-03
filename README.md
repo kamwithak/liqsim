@@ -5,8 +5,9 @@ Simulates how a perp venue liquidates positions while the underlying market is c
 Stock perps trade all weekend. The stocks don't. Over the weekend the perp moves on its own thin order book,
 and on Monday the real price arrives as a gap. liqsim answers two questions about that:
 
-1. How much backstop capital does a venue need? `liqsim stress` runs weekend shocks through the venue's
-   liquidation process and finds the smallest backstop that avoids auto-deleveraging.
+1. How much backstop does a venue need, and of what kind? `liqsim stress` runs weekend shocks through the
+   venue's liquidation process and finds the smallest backstop that avoids auto-deleveraging. The backstop
+   is pluggable: a vault, an insurance fund, none, or a venue's own design.
 2. Would a different rule have helped? `liqsim replay` re-runs liquidations that really happened under a
    rule the venue could use while the market is closed.
 
@@ -16,9 +17,9 @@ cargo run --release -- stress --scenario examples/backstop/scenario.toml
 
 ## Sizing a backstop
 
-The example is a stock perp with $5M of open interest on each side, 20x maximum leverage, a $50k backstop,
-and the order-book depth of a typical Hyperliquid stock perp. Half of each move happens over the weekend and
-the rest is Monday's gap.
+The example is a stock perp with $5M of open interest on each side, 20x maximum leverage, a $50k vault, and
+the order-book depth of a typical Hyperliquid stock perp. Half of each move happens over the weekend and the
+rest is Monday's gap.
 
 | Weekend move | Accounts liquidated | Deficit | Backstop needed |
 |---|---:|---:|---:|
@@ -35,7 +36,7 @@ A 15% move needs more backstop than a 20% one. At 20%, the weekend drift pushes 
 liquidation price while there is still margin to close them in the book. At 15%, the drift stops just short,
 and Monday's gap takes 45 of them through bankruptcy at once.
 
-At −30% the $50k backstop runs out. Auto-deleveraging then closes 11 bankrupt accounts against 87 profitable
+At −30% the $50k vault runs out. Auto-deleveraging then closes 11 bankrupt accounts against 87 profitable
 ones, which lose $57.8k between them.
 
 Every input except the depth is an assumption. Put in your own in
@@ -46,21 +47,56 @@ liquidation in one shock:
 cargo run --release -- venue --scenario examples/backstop/scenario.toml --move=-0.3 --events events.csv
 ```
 
+## Which backstop
+
+`--backstop` runs the same scenario with another design:
+
+| Design | −15% | −30% |
+|---|---|---|
+| Vault: takes positions over (Hyperliquid) | $46.7k avoids ADL | $106.9k avoids ADL |
+| Insurance fund: pays shortfalls, holds nothing (Binance, Bybit) | 46 accounts deleveraged; no capital avoids it | 99; no capital avoids it |
+| None | 120 accounts deleveraged | 120 |
+
+An insurance fund can't stop the gap reaching ADL, however much money it has. Every bankrupt position still
+has to close in the order book, and at Monday's gap the book can't take them all. A vault can, because it
+takes positions off the book. What the insurance fund lacks is depth, not capital.
+
+```sh
+cargo run --release -- stress --scenario examples/backstop/scenario.toml --backstop insurance-fund
+```
+
 ## How liquidation works
 
 A position below maintenance margin goes through these steps in order:
 
-1. Order book. The position is sold into the book, in slices if it is large. If a fill lands past the
-   position's bankruptcy price, the backstop pays the difference.
+1. Order book. The position is sold into the book, in slices if it is large. A fill never leaves a
+   position bankrupt: a close past the bankruptcy price goes ahead only if the backstop pays the difference,
+   and otherwise the book takes as much as leaves the position solvent.
 2. Backstop. Below two thirds of maintenance margin (Hyperliquid's rule), or if the book can't take it, the
-   backstop takes the position over, if it has the room and the capital.
-3. Auto-deleveraging (ADL). Otherwise the position is closed against the most profitable traders on the
-   other side, at its bankruptcy price.
+   position is offered to the backstop. Its policy decides whether to take it over.
+3. Auto-deleveraging (ADL). A bankrupt position that nothing else takes is closed against the most profitable
+   traders on the other side, at its bankruptcy price.
 4. Forced. Anything left goes to the backstop anyway. If that puts it below zero, the shortfall is bad debt.
 
-The tests check, across hundreds of thousands of random cases, that money is never created or lost, no trader
-ends below zero, and the same inputs always give the same result. [`docs/model.md`](docs/model.md) has the
-exact rules.
+The tests check, across hundreds of thousands of random cases and every backstop design, that money is never
+created or lost, no trader ends below zero, and the same inputs always give the same result.
+[`docs/model.md`](docs/model.md) has the exact rules.
+
+## Your own backstop
+
+A backstop is a Rust trait with three decisions, each of which defaults to no:
+
+- `take_over`: take this position, with whatever margin it has left?
+- `covers`: pay this shortfall so the position can close in the book?
+- `unwind`: how much inventory to sell into the book this step?
+
+The engine keeps the backstop's cash and inventory and makes every transfer, so a policy only decides and
+can't break the accounting. [`custom_backstop.rs`](crates/liqsim-core/examples/custom_backstop.rs) writes
+one (it takes small positions over and insures the rest) and compares it with the built-in designs:
+
+```sh
+cargo run --release --example custom_backstop
+```
 
 ## Replaying real liquidations
 
@@ -121,7 +157,8 @@ cargo clippy --all-targets -- -D warnings
 PROPTEST_CASES=100000 cargo test --release   # longer random testing
 ```
 
-`liqsim-core` is the engine, with no dependencies. `liqsim-cli` is the `liqsim` command.
+`liqsim-core` is the engine, with no dependencies: `venue` for the liquidation engine and `stress`, `replay`
+for replays. `liqsim-cli` is the `liqsim` command.
 
 ## Next
 

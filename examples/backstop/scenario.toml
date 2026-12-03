@@ -21,7 +21,13 @@ guard_steps = 0            # steps under maintenance before a liquidation goes t
 # band = 0.10              # maintenance tested at the mark clamped to ±10% of the close
 
 [backstop]
+# vault: takes positions over and unwinds them into the book (Hyperliquid's liquidator vault)
+# insurance-fund: pays shortfalls past bankruptcy, never holds a position (Binance, Bybit)
+# none: what the book cannot close goes to ADL
+# --backstop on the command line swaps the design without editing this file.
+kind = "vault"
 capital_usd = 50000
+# The rest apply to a vault only.
 # max_inventory_usd = 2000000   # unlimited when left out
 unwind_participation = 0.25     # share of the depth within unwind_max_bps it takes per step
 unwind_max_bps = 50

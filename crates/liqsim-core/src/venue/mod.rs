@@ -1,27 +1,29 @@
-//! A venue's liquidation waterfall: the book, then the backstop, then auto-deleveraging.
+//! A venue's liquidation engine: the order book, then the backstop, then auto-deleveraging.
 //!
-//! [`crate::replay`] asks what a different rule would have done to liquidations that happened. This module
-//! simulates the venue itself: a book of isolated positions, stepped along a mark path, each position
-//! liquidated through the waterfall when it falls under maintenance margin:
+//! A book of isolated positions is stepped along a mark path. Each step, every position under maintenance
+//! margin goes down the same steps, most distressed first:
 //!
-//! 1. **Book.** The position is closed into resting depth, in slices if it is large. Fills walk down the
-//!    depth curve, and depth one liquidation takes is gone for the next in the same step. A fill past the
-//!    trader's bankruptcy price is paid for by the backstop, acting as the insurance fund.
-//! 2. **Backstop.** Once equity is below `backstop_trigger` × maintenance (Hyperliquid: two thirds), or the
-//!    book could not fill, the backstop takes the position over with whatever equity is left, if that keeps
-//!    it within its inventory cap and solvent.
-//! 3. **ADL.** A bankrupt position the backstop cannot take is closed against opposite traders, highest
+//! 1. **Book.** Closed into resting depth, in slices if it is large. Depth one liquidation takes is gone
+//!    for the next in the same step. A fill never leaves a position bankrupt: a full close past the
+//!    bankruptcy price goes ahead only if the backstop pays the shortfall, and otherwise the book takes as
+//!    much as leaves the position solvent.
+//! 2. **Backstop.** Below `backstop_trigger` × maintenance (Hyperliquid: two thirds), or when the book
+//!    could not close it, the position is offered to the backstop, whose policy decides. See [`Backstop`]:
+//!    a [`Vault`] takes positions over, an [`InsuranceFund`] only pays shortfalls, [`NoBackstop`] does
+//!    neither, and a venue can write its own.
+//! 3. **ADL.** A bankrupt position nothing else will take is closed against opposite traders, highest
 //!    profit × leverage first, at its bankruptcy price. No counterparty is taken below zero equity.
-//! 4. **Last resort.** Whatever is left goes to the backstop anyway. If that sinks it, the shortfall is bad
+//! 4. **Last resort.** Anything left goes to the backstop anyway. If that sinks it, the shortfall is bad
 //!    debt.
 //!
-//! While the underlying is shut, a [`TriggerPolicy`] can delay step 1 (a guard, a band). A bankrupt
-//! position is liquidated at once whatever the policy says.
+//! While the underlying is shut, a [`TriggerPolicy`] (a guard, a band) can delay the first step for a
+//! position that still has margin. A bankrupt position is liquidated at once.
 //!
-//! Money is conserved: every transfer is between two parties (traders, the backstop, and the book's
-//! makers), so the sum of their cash never changes and longs always equal shorts. The mark is an input;
-//! liquidations move fills, not the mark.
+//! Every transfer is between two parties (traders, the backstop, and the book's makers), so the sum of
+//! their cash never changes and longs always equal shorts. The mark is an input: liquidations move fills,
+//! not the mark.
 
+mod backstop;
 mod book;
 mod engine;
 mod params;
@@ -30,9 +32,10 @@ mod summary;
 
 use std::fmt;
 
+pub use backstop::{Backstop, Holdings, InsuranceFund, NoBackstop, Offer, Unwind, Vault};
 pub use book::{DepthProfile, Fill};
 pub use engine::{Event, Party, PositionSpec, Stage, Tick, Trader, Venue, simulate};
-pub use params::{BackstopParams, Partial, TriggerPolicy, VenueParams};
+pub use params::{Partial, TriggerPolicy, VenueParams};
 pub use scenario::{BookSpec, Shock, min_backstop_capital, synthetic_book, weekend_path};
 pub use summary::VenueSummary;
 

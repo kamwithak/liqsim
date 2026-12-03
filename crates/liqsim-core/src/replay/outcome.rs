@@ -1,4 +1,4 @@
-use crate::{Execution, Liquidation};
+use super::{Execution, Liquidation};
 
 /// What became of a liquidated position under a rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,8 +61,8 @@ pub fn score(liq: &Liquidation, exec: Execution, end_price: f64, maintenance: f6
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Side, Window};
     use super::*;
-    use crate::{Side, Window};
 
     fn liq(side: Side) -> Liquidation {
         Liquidation {

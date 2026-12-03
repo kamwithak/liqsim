@@ -99,7 +99,7 @@ impl Venue {
         s.trader_cost = self.tally.trader_cost;
         s.deficit = self.tally.deficit;
         let equity = self.backstop.equity(mark);
-        s.backstop_pnl = equity - self.params.backstop.capital;
+        s.backstop_pnl = equity - self.params.backstop_capital;
         s.backstop_min_equity = self.tally.backstop_min_equity;
         s.backstop_max_inventory = self.tally.backstop_max_inventory;
         s.backstop_end_inventory = self.backstop.size.abs() * mark;

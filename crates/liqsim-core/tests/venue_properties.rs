@@ -1,8 +1,11 @@
 //! What must hold after every step, on random books, paths and engine settings.
 #![allow(clippy::cast_possible_wrap)] // tick indices here are tiny
 
+use std::sync::Arc;
+
 use liqsim_core::venue::{
-    BackstopParams, DepthProfile, Partial, PositionSpec, Tick, TriggerPolicy, Venue, VenueParams,
+    Backstop, DepthProfile, InsuranceFund, NoBackstop, Partial, PositionSpec, Tick, TriggerPolicy,
+    Vault, Venue, VenueParams,
 };
 use proptest::prelude::*;
 
@@ -37,22 +40,33 @@ fn path() -> impl Strategy<Value = Vec<Tick>> {
     })
 }
 
+fn backstop() -> impl Strategy<Value = Arc<dyn Backstop>> {
+    prop_oneof![
+        (prop_oneof![Just(f64::INFINITY), 0.0..20_000.0f64], 0.05..1.0f64, 5.0..200.0f64, any::<bool>()).prop_map(
+            |(max_inventory_usd, unwind_participation, unwind_max_bps, unwind_when_closed)| -> Arc<dyn Backstop> {
+                Arc::new(Vault { max_inventory_usd, unwind_participation, unwind_max_bps, unwind_when_closed })
+            }
+        ),
+        Just(Arc::new(InsuranceFund) as Arc<dyn Backstop>),
+        Just(Arc::new(NoBackstop) as Arc<dyn Backstop>),
+    ]
+}
+
 prop_compose! {
     fn params()(
         max_lev in 2.0..30.0f64,
         capital in prop_oneof![Just(0.0), 0.0..50_000.0f64],
-        cap in prop_oneof![Just(f64::INFINITY), 0.0..20_000.0f64],
+        backstop in backstop(),
         adl in any::<bool>(),
         guard in 0u32..4,
         band in prop::option::of(0.02..0.3f64),
         partial in prop::option::of((0.0..5_000.0f64, 0.05..1.0f64)),
         fee in 0.0..0.01f64,
         depth in 100.0..1e6f64,
-        unwind_when_closed in any::<bool>(),
     ) -> VenueParams {
         let open = DepthProfile::new([(10.0, depth), (100.0, depth * 5.0)]).unwrap();
         let mut p = VenueParams::with_defaults(max_lev, capital, open.clone(), open.scaled(0.3));
-        p.backstop = BackstopParams { max_inventory_usd: cap, unwind_when_closed, ..p.backstop };
+        p.backstop = backstop;
         p.adl = adl;
         p.trigger = TriggerPolicy { guard_steps: guard, band };
         p.partial = partial.map(|(above_usd, fraction)| Partial { above_usd, fraction });
@@ -95,11 +109,12 @@ proptest! {
     /// capital that sends nothing to ADL or a forced takeover stays clean with more.
     #[test]
     fn a_clean_backstop_stays_clean_with_more_capital(
-        positions in book(), ticks in path(), capital in 0.0..20_000.0f64, extra in 0.0..20_000.0f64,
+        positions in book(), ticks in path(), policy in backstop(), capital in 0.0..20_000.0f64, extra in 0.0..20_000.0f64,
     ) {
         let open = DepthProfile::new([(10.0, 1e5), (100.0, 5e5)]).unwrap();
         let clean = |c: f64| {
-            let p = VenueParams::with_defaults(10.0, c, open.clone(), open.scaled(0.3));
+            let mut p = VenueParams::with_defaults(10.0, c, open.clone(), open.scaled(0.3));
+            p.backstop = policy.clone();
             let mut v = Venue::new(p, &positions, ticks[0].mark).unwrap();
             for &t in &ticks { v.step(t); }
             let s = v.summary();

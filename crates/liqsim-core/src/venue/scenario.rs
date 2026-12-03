@@ -143,7 +143,7 @@ pub fn weekend_path(mark: f64, shock: &Shock) -> Vec<Tick> {
 /// a forced takeover, to within a dollar or 0.01% of the answer. `None` if even `ceiling` is not enough.
 ///
 /// More capital lets the backstop absorb more, so the outcome falls with capital; the search is a
-/// bisection on that. `params.backstop.capital` is ignored.
+/// bisection on that. `params.backstop_capital` is ignored.
 ///
 /// # Errors
 /// As [`simulate`].
@@ -155,7 +155,7 @@ pub fn min_backstop_capital(
 ) -> Result<Option<f64>, VenueError> {
     let clean = |capital: f64| -> Result<bool, VenueError> {
         let mut p = params.clone();
-        p.backstop.capital = capital;
+        p.backstop_capital = capital;
         let s = simulate(&p, positions, path)?.summary();
         Ok(s.adl_notional == 0.0 && s.forced == 0)
     };

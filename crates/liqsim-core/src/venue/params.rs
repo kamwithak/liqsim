@@ -1,6 +1,8 @@
 //! What a venue's liquidation engine is configured with.
 
-use super::{DepthProfile, VenueError};
+use std::sync::Arc;
+
+use super::{Backstop, DepthProfile, Vault, VenueError};
 
 /// Large positions go to the book in slices: `fraction` of the position per step, when its notional is
 /// above `above_usd`. Hyperliquid documents 20% slices for large positions.
@@ -12,8 +14,8 @@ pub struct Partial {
     pub fraction: f64,
 }
 
-/// Rules that change *when* a position counts as liquidatable while the underlying is shut. A bankrupt
-/// position (equity at or below zero at the mark) is liquidated at once whatever these say.
+/// Rules that change *when* a position counts as due while the underlying is shut. A bankrupt position
+/// (equity at or below zero at the mark) is due at once whatever these say.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TriggerPolicy {
     /// Steps a position must stay under maintenance margin, consecutively, before it is liquidated. Zero
@@ -24,32 +26,14 @@ pub struct TriggerPolicy {
     pub band: Option<f64>,
 }
 
-/// The backstop: the venue's own vault, which takes over positions the book cannot absorb and doubles
-/// as the insurance fund that covers fills past bankruptcy.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BackstopParams {
-    /// Whether it takes positions over at all.
-    pub enabled: bool,
-    /// Its starting equity, USD.
-    pub capital: f64,
-    /// The most inventory it will hold, in USD at the mark.
-    pub max_inventory_usd: f64,
-    /// Share of the book's depth within `unwind_max_bps` it takes per step when unwinding.
-    pub unwind_participation: f64,
-    /// How far from the mark its unwind orders may fill, bps.
-    pub unwind_max_bps: f64,
-    /// Whether it unwinds while the underlying is shut, or holds until it opens.
-    pub unwind_when_closed: bool,
-}
-
 /// One market's liquidation engine.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct VenueParams {
     /// Maintenance margin as a fraction of notional. Hyperliquid: half the initial margin at maximum
     /// leverage, `1 / (2 × max leverage)`.
     pub maintenance_rate: f64,
-    /// Equity, as a fraction of maintenance margin, below which the backstop takes over instead of the
-    /// book. Hyperliquid documents two thirds.
+    /// Equity, as a fraction of maintenance margin, below which a position goes to the backstop instead of
+    /// the book. Hyperliquid documents two thirds.
     pub backstop_trigger: f64,
     /// Slicing of large positions; `None` sends every position whole.
     pub partial: Option<Partial>,
@@ -57,11 +41,13 @@ pub struct VenueParams {
     pub max_slippage_bps: f64,
     /// Fee on liquidation fills through the book, as a fraction of notional, paid to the backstop.
     pub liquidation_fee_rate: f64,
-    /// When positions count as liquidatable while the underlying is shut.
+    /// When positions count as due while the underlying is shut.
     pub trigger: TriggerPolicy,
-    /// The backstop.
-    pub backstop: BackstopParams,
-    /// Whether bankrupt positions the backstop cannot take are auto-deleveraged against opposite traders.
+    /// The backstop's policy.
+    pub backstop: Arc<dyn Backstop>,
+    /// The backstop's starting cash, USD.
+    pub backstop_capital: f64,
+    /// Whether bankrupt positions nothing else can take are closed against opposite traders.
     pub adl: bool,
     /// Depth while the underlying trades.
     pub book_open: DepthProfile,
@@ -70,9 +56,9 @@ pub struct VenueParams {
 }
 
 impl VenueParams {
-    /// Hyperliquid's documented defaults around a market's maximum leverage and two depth profiles: no
-    /// slicing, 100 bps slippage cap, no fee, a backstop with `capital` and a 25% unwind participation
-    /// within 50 bps that waits for the open, and ADL on.
+    /// Hyperliquid's documented rules around a market's maximum leverage and two depth profiles: a
+    /// [`Vault`] backstop with `capital`, taking over below two thirds of maintenance, no slicing, a 100 bps
+    /// slippage cap, no fee, and ADL on.
     #[must_use]
     pub fn with_defaults(
         max_leverage: f64,
@@ -87,63 +73,49 @@ impl VenueParams {
             max_slippage_bps: 100.0,
             liquidation_fee_rate: 0.0,
             trigger: TriggerPolicy::default(),
-            backstop: BackstopParams {
-                enabled: true,
-                capital,
-                max_inventory_usd: f64::INFINITY,
-                unwind_participation: 0.25,
-                unwind_max_bps: 50.0,
-                unwind_when_closed: false,
-            },
+            backstop: Arc::new(Vault::default()),
+            backstop_capital: capital,
             adl: true,
             book_open,
             book_closed,
         }
     }
 
-    /// Check every parameter is in range.
+    /// Check every setting is in range, the backstop's included.
     ///
     /// # Errors
-    /// Naming the first parameter out of range.
+    /// Naming the first setting out of range.
     pub fn validate(&self) -> Result<(), VenueError> {
         let bad = |what: &str| Err(VenueError::Params(what.into()));
-        // Each test is written so that NaN fails it.
-        let open_unit = |x: f64| x > 0.0 && x < 1.0;
+        // Each test is false for NaN, so NaN is refused.
+        let unit = |x: f64| x > 0.0 && x < 1.0;
         let positive = |x: f64| x > 0.0;
         let non_negative = |x: f64| x >= 0.0;
-        if !open_unit(self.maintenance_rate) {
+        if !unit(self.maintenance_rate) {
             return bad("maintenance_rate must be between 0 and 1");
         }
-        if !positive(self.backstop_trigger) || self.backstop_trigger > 1.0 {
+        if !(self.backstop_trigger > 0.0 && self.backstop_trigger <= 1.0) {
             return bad("backstop_trigger must be in (0, 1]");
         }
         if let Some(p) = self.partial
-            && !(non_negative(p.above_usd) && positive(p.fraction) && p.fraction <= 1.0)
+            && !(p.above_usd >= 0.0 && p.fraction > 0.0 && p.fraction <= 1.0)
         {
             return bad("partial needs above_usd >= 0 and fraction in (0, 1]");
         }
-        if !positive(self.max_slippage_bps)
-            || !non_negative(self.liquidation_fee_rate)
-            || self.liquidation_fee_rate >= 1.0
-        {
-            return bad("max_slippage_bps must be positive and liquidation_fee_rate in [0, 1)");
+        if !positive(self.max_slippage_bps) {
+            return bad("max_slippage_bps must be positive");
+        }
+        if !(self.liquidation_fee_rate >= 0.0 && self.liquidation_fee_rate < 1.0) {
+            return bad("liquidation_fee_rate must be in [0, 1)");
         }
         if let Some(band) = self.trigger.band
-            && !open_unit(band)
+            && !unit(band)
         {
             return bad("band must be between 0 and 1");
         }
-        let b = &self.backstop;
-        let backstop_ok = non_negative(b.capital)
-            && non_negative(b.max_inventory_usd)
-            && positive(b.unwind_max_bps)
-            && positive(b.unwind_participation)
-            && b.unwind_participation <= 1.0;
-        if !backstop_ok {
-            return bad(
-                "backstop needs capital and max_inventory_usd >= 0, unwind_max_bps > 0, unwind_participation in (0, 1]",
-            );
+        if !non_negative(self.backstop_capital) {
+            return bad("backstop_capital must be at least 0");
         }
-        Ok(())
+        self.backstop.validate()
     }
 }

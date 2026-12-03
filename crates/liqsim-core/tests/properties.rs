@@ -1,7 +1,8 @@
 //! Properties every rule must keep, on random price paths.
 #![allow(clippy::cast_possible_wrap)] // candle counts here are tiny
 
-use liqsim_core::{Fate, Liquidation, Millis, Rule, Side, Window, replay, score};
+use liqsim_core::Millis;
+use liqsim_core::replay::{Fate, Liquidation, Rule, Side, Window, replay, score};
 use proptest::prelude::*;
 
 const STEP: Millis = 15 * 60_000;

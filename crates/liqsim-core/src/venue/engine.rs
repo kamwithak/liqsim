@@ -1,6 +1,6 @@
 //! The liquidation waterfall, one step at a time.
 
-use super::{VenueError, VenueParams};
+use super::{Holdings, Offer, VenueError, VenueParams};
 use crate::Millis;
 
 /// A trader's position as the run starts.
@@ -181,6 +181,18 @@ pub struct Venue {
     used: (f64, f64),
 }
 
+/// A book fill worked out before it is made.
+#[derive(Clone, Copy, Debug)]
+struct Plan {
+    units: f64,
+    usd: f64,
+    price: f64,
+    fee: f64,
+    /// The trader's cash and size after the fill.
+    cash: f64,
+    size: f64,
+}
+
 /// Changes `size` by `delta` at `price`, paying for it from `cash`.
 fn trade(size: &mut f64, cash: &mut f64, delta: f64, price: f64) {
     *size += delta;
@@ -233,7 +245,7 @@ impl Venue {
         };
         let backstop = Party {
             size: 0.0,
-            cash: params.backstop.capital,
+            cash: params.backstop_capital,
         };
         let cash_at_start =
             traders.iter().map(|t| t.cash).sum::<f64>() + backstop.cash + makers.cash;
@@ -373,120 +385,168 @@ impl Venue {
         self.tally.deficit += (-before).max(0.0);
     }
 
-    fn waterfall(&mut self, i: usize, time: Millis, mark: f64, closed: bool) {
-        let (rate, trigger) = (self.params.maintenance_rate, self.params.backstop_trigger);
-        let health = |t: &Trader| (t.equity(mark), rate * t.size.abs() * mark);
+    /// The backstop's holdings at `mark`, as its policy sees them.
+    fn holdings(&self, mark: f64) -> Holdings {
+        Holdings {
+            size: self.backstop.size,
+            cash: self.backstop.cash,
+            mark,
+        }
+    }
 
-        // 1. The book, while the position is still above the backstop line.
-        let (equity, mm) = health(&self.traders[i]);
-        if equity > 0.0 && equity >= trigger * mm {
+    /// Equity at or above `backstop_trigger` × maintenance: the book's to liquidate, not the backstop's.
+    fn above_backstop_line(&self, i: usize, mark: f64) -> bool {
+        let t = &self.traders[i];
+        let equity = t.equity(mark);
+        equity > 0.0
+            && equity
+                >= self.params.backstop_trigger * self.params.maintenance_rate * t.size.abs() * mark
+    }
+
+    fn waterfall(&mut self, i: usize, time: Millis, mark: f64, closed: bool) {
+        // 1. The book, in slices, while the position is above the backstop line.
+        if self.above_backstop_line(i, mark) {
             let filled = self.book(i, time, mark, closed, true);
-            if self.traders[i].size == 0.0 {
-                return;
-            }
-            let (equity, mm) = health(&self.traders[i]);
-            if filled > 0.0 && equity > 0.0 && equity >= trigger * mm {
-                return; // the rest goes on the next step
+            if self.traders[i].size == 0.0 || (filled > 0.0 && self.above_backstop_line(i, mark)) {
+                return; // closed, or the rest goes on the next step
             }
         }
-        // 2. The backstop, within its limits.
-        if self.backstop_can_take(i, mark) {
+        // 2. The backstop takes it over, if its policy will.
+        let t = &self.traders[i];
+        let offer = Offer {
+            size: t.size,
+            equity: t.equity(mark),
+            mark,
+        };
+        if self.params.backstop.take_over(&offer, &self.holdings(mark)) {
             self.takeover(i, time, mark, false);
             return;
         }
-        // 3. A bankrupt position the backstop cannot take: ADL, then the backstop as last resort.
-        if self.traders[i].equity(mark) <= 0.0 {
-            self.resolve_bankrupt(i, time, mark);
-            return;
-        }
-        // Solvent, but the backstop will not take it: the book takes what it can, unsliced, and the rest
-        // waits for the next step, unless the fill itself went past bankruptcy.
+        // 3. The book, whole. A shortfall past bankruptcy closes only if the backstop covers it.
         self.book(i, time, mark, closed, false);
+        // 4. A bankrupt remainder: ADL, then the backstop as last resort. A solvent one waits.
         if self.traders[i].size != 0.0 && self.traders[i].equity(mark) <= 0.0 {
-            self.resolve_bankrupt(i, time, mark);
+            if self.params.adl {
+                self.adl(i, time, mark);
+            }
+            if self.traders[i].size != 0.0 {
+                self.takeover(i, time, mark, true);
+            }
         }
     }
 
-    fn resolve_bankrupt(&mut self, i: usize, time: Millis, mark: f64) {
-        if self.params.adl {
-            self.adl(i, time, mark);
-        }
-        if self.traders[i].size != 0.0 {
-            self.takeover(i, time, mark, true);
-        }
-    }
-
-    /// Close part (or all) of trader `i` into the book. Returns the base units closed.
-    fn book(&mut self, i: usize, time: Millis, mark: f64, closed: bool, sliced: bool) -> f64 {
+    /// What closing `size` of trader `i` into the book would do: the units it fills, at what price, the
+    /// fee, and the trader's cash and size after. Pure: nothing changes.
+    fn plan(&self, i: usize, size: f64, mark: f64, closed: bool) -> Option<Plan> {
         let p = &self.params;
         let t = &self.traders[i];
         let (sign, held) = (t.size.signum(), t.size.abs());
-        let want = match p.partial {
-            Some(part) if sliced && held * mark > part.above_usd => held * part.fraction,
-            _ => held,
-        };
         let profile = if closed { &p.book_closed } else { &p.book_open };
         let used = if sign > 0.0 { self.used.0 } else { self.used.1 };
-        let fill = profile.fill(used, want * mark, p.max_slippage_bps);
+        let fill = profile.fill(used, size * mark, p.max_slippage_bps);
         if fill.usd <= 0.0 {
-            return 0.0;
+            return None;
         }
-        if sign > 0.0 {
-            self.used.0 += fill.usd;
-        } else {
-            self.used.1 += fill.usd;
-        }
-        let size = if fill.usd >= want * mark * (1.0 - 1e-12) {
-            want
+        let units = if fill.usd >= size * mark * (1.0 - 1e-12) {
+            size
         } else {
             fill.usd / mark
         };
         let price = mark * (1.0 - sign * fill.avg_bps / 1e4);
-        let fee = p.liquidation_fee_rate * size * mark;
+        let fee = p.liquidation_fee_rate * units * mark;
+        let left = if (held - units).abs() <= held * 1e-12 {
+            0.0
+        } else {
+            t.size - sign * units
+        };
+        Some(Plan {
+            units,
+            usd: fill.usd,
+            price,
+            fee,
+            cash: t.cash + sign * units * price - fee,
+            size: left,
+        })
+    }
 
-        let t = &mut self.traders[i];
-        trade(&mut t.size, &mut t.cash, -sign * size, price);
-        if t.size.abs() <= held * 1e-12 {
-            t.size = 0.0;
+    /// Close up to `want` units of trader `i` into the book (`want` is a slice of the position, or all of
+    /// it). A fill may never leave a position bankrupt. A full close past bankruptcy goes ahead only if
+    /// the backstop pays the shortfall; otherwise the book takes the most it can that leaves the position
+    /// solvent. Returns the units closed.
+    fn book(&mut self, i: usize, time: Millis, mark: f64, closed: bool, sliced: bool) -> f64 {
+        let held = self.traders[i].size.abs();
+        let want = match self.params.partial {
+            Some(part) if sliced && held * mark > part.above_usd => held * part.fraction,
+            _ => held,
+        };
+        let solvent = |p: &Plan| p.size != 0.0 && p.cash + p.size * mark >= 0.0;
+        let clean_close = |p: &Plan| p.size == 0.0 && p.cash >= 0.0;
+        let Some(mut plan) = self.plan(i, want, mark, closed) else {
+            return 0.0;
+        };
+        let mut shortfall = 0.0;
+        if plan.size == 0.0
+            && plan.cash < 0.0
+            && self
+                .params
+                .backstop
+                .covers(-plan.cash, &self.holdings(mark))
+        {
+            shortfall = -plan.cash;
+        } else if !clean_close(&plan) && !solvent(&plan) {
+            // Bisect for the largest fill that leaves the position solvent. Slippage only grows with
+            // size, so the solvent fills are an interval from zero.
+            let (mut lo, mut hi) = (0.0, plan.units.min(want));
+            let mut best = None;
+            for _ in 0..40 {
+                let mid = f64::midpoint(lo, hi);
+                match self.plan(i, mid, mark, closed) {
+                    Some(p) if solvent(&p) => {
+                        lo = mid;
+                        best = Some(p);
+                    }
+                    _ => hi = mid,
+                }
+            }
+            match best {
+                Some(p) => plan = p,
+                None => return 0.0,
+            }
         }
-        t.cash -= fee;
+
+        let sign = self.traders[i].size.signum();
+        if sign > 0.0 {
+            self.used.0 += plan.usd;
+        } else {
+            self.used.1 += plan.usd;
+        }
+        let t = &mut self.traders[i];
+        t.size = plan.size;
+        t.cash = plan.cash + shortfall;
         t.stage = t.stage.max(Some(Stage::Book));
         trade(
             &mut self.makers.size,
             &mut self.makers.cash,
-            sign * size,
-            price,
+            sign * plan.units,
+            plan.price,
         );
-        self.backstop.cash += fee;
+        self.backstop.cash += plan.fee - shortfall;
         self.events.push(Event::Book {
             time,
             trader: i,
-            size,
-            price,
+            size: plan.units,
+            price: plan.price,
             mark,
-            fee,
+            fee: plan.fee,
         });
-
-        let t = &mut self.traders[i];
-        if t.size == 0.0 && t.cash < 0.0 {
-            let paid = -t.cash;
-            t.cash = 0.0;
-            self.backstop.cash -= paid;
+        if shortfall > 0.0 {
             self.events.push(Event::Insurance {
                 time,
                 trader: i,
-                usd: paid,
+                usd: shortfall,
             });
         }
-        size
-    }
-
-    fn backstop_can_take(&self, i: usize, mark: f64) -> bool {
-        let b = &self.params.backstop;
-        let t = &self.traders[i];
-        b.enabled
-            && (self.backstop.size + t.size).abs() * mark <= b.max_inventory_usd * (1.0 + 1e-12)
-            && self.backstop.equity(mark) + t.equity(mark) >= 0.0
+        plan.units
     }
 
     fn takeover(&mut self, i: usize, time: Millis, mark: f64, forced: bool) {
@@ -564,8 +624,7 @@ impl Venue {
     }
 
     fn unwind(&mut self, time: Millis, mark: f64, closed: bool) {
-        let b = self.params.backstop;
-        if self.backstop.size == 0.0 || (closed && !b.unwind_when_closed) {
+        if self.backstop.size == 0.0 {
             return;
         }
         let profile = if closed {
@@ -573,11 +632,16 @@ impl Venue {
         } else {
             &self.params.book_open
         };
+        let Some(order) = self
+            .params
+            .backstop
+            .unwind(&self.holdings(mark), closed, profile)
+        else {
+            return;
+        };
         let (sign, held) = (self.backstop.size.signum(), self.backstop.size.abs());
-        let budget = b.unwind_participation * profile.depth_within(b.unwind_max_bps);
         let used = if sign > 0.0 { self.used.0 } else { self.used.1 };
-        let want = (held * mark).min(budget);
-        let fill = profile.fill(used, want, b.unwind_max_bps);
+        let fill = profile.fill(used, order.usd.min(held * mark), order.max_bps);
         if fill.usd <= 0.0 {
             return;
         }

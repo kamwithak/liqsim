@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use liqsim_core::{Liquidation, Rule, Scored, replay, score, summarize};
+use liqsim_core::replay::{Liquidation, Rule, Scored, replay, score, summarize};
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]

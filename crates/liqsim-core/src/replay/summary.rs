@@ -1,4 +1,4 @@
-use crate::{Fate, Liquidation, Outcome, Verdict};
+use super::{Fate, Liquidation, Outcome, Verdict};
 
 /// One liquidation with its outcome under a rule.
 #[derive(Clone, Copy, Debug)]

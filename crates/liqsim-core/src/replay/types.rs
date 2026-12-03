@@ -1,5 +1,4 @@
-/// Milliseconds since the Unix epoch, UTC.
-pub type Millis = i64;
+use crate::Millis;
 
 /// Which side of the market the liquidated position was on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -1,6 +1,6 @@
 [package]
 name = "liqsim-cli"
-description = "Command-line replay of perp liquidations under closed-market rules."
+description = "The liqsim command: stress a perp venue's backstop against weekend gaps, and replay liquidations under closed-market rules."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

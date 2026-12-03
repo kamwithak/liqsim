@@ -1,6 +1,6 @@
 [package]
 name = "liqsim-core"
-description = "Replay perp liquidations under the rules a venue could run while the underlying market is shut."
+description = "Simulate a perp venue's liquidation engine (order book, pluggable backstop, auto-deleveraging) through closed-market shocks, and replay real liquidations under closed-market rules."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

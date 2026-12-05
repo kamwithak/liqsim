@@ -163,6 +163,8 @@ pub(super) struct Tally {
     pub backstop_min_equity: f64,
     pub backstop_max_inventory: f64,
     pub cash_at_start: f64,
+    /// The largest push liquidations gave the mark, as a fraction of the path's price.
+    pub max_impact: f64,
 }
 
 /// One market's traders, backstop and book, stepped along a mark path.
@@ -179,6 +181,9 @@ pub struct Venue {
     reference: Option<f64>,
     /// USD of depth taken this step: (bids, asks).
     used: (f64, f64),
+    /// The mark is the path's price × this. It is 1 unless an [`Impact`](super::Impact) is set.
+    push: f64,
+    last_time: Option<Millis>,
 }
 
 /// A book fill worked out before it is made.
@@ -264,6 +269,8 @@ impl Venue {
             last_open_mark: None,
             reference: None,
             used: (0.0, 0.0),
+            push: 1.0,
+            last_time: None,
         })
     }
 
@@ -310,11 +317,35 @@ impl Venue {
         self.traders.iter().map(|t| t.size).sum::<f64>() + self.backstop.size + self.makers.size
     }
 
+    /// The mark the last step ran at: the tick's price, times the push with an
+    /// [`Impact`](super::Impact).
+    #[must_use]
+    pub fn mark(&self) -> f64 {
+        self.last_mark
+    }
+
+    /// The mark is the path's price times this: above 1 when liquidations have pushed it up, below when
+    /// down. Always 1 without an [`Impact`](super::Impact).
+    #[must_use]
+    pub fn push(&self) -> f64 {
+        self.push
+    }
+
     /// Advance one step: liquidate every position that is due, most distressed first, then let the
     /// backstop unwind. Depth taken by one liquidation is gone for the next within the same step; the
-    /// book refills by the next step.
+    /// book refills by the next step. With an [`Impact`](super::Impact), the mark is the tick's price
+    /// times the push left by earlier steps, and this step's orders add to it.
     pub fn step(&mut self, tick: Tick) {
-        let Tick { time, mark, closed } = tick;
+        let Tick { time, closed, .. } = tick;
+        if let (Some(impact), Some(before)) = (self.params.impact, self.last_time)
+            && let Some(h) = impact.half_life
+        {
+            self.push = self
+                .push
+                .powf(0.5_f64.powf((time - before) as f64 / h as f64));
+        }
+        self.last_time = Some(time);
+        let mark = tick.mark * self.push;
         if closed {
             if self.reference.is_none() {
                 self.reference = Some(self.last_open_mark.unwrap_or(mark));
@@ -342,6 +373,23 @@ impl Venue {
             }
         }
         self.unwind(time, mark, closed);
+        if let Some(impact) = self.params.impact {
+            let profile = if closed {
+                &self.params.book_closed
+            } else {
+                &self.params.book_open
+            };
+            let walked = |usd: f64| {
+                if usd > 0.0 {
+                    profile.bps_at(usd) / 1e4
+                } else {
+                    0.0
+                }
+            };
+            let (down, up) = (walked(self.used.0), walked(self.used.1));
+            self.push *= (1.0 + impact.permanent * (up - down)).max(1e-9);
+            self.tally.max_impact = self.tally.max_impact.max((self.push - 1.0).abs());
+        }
 
         self.tally.backstop_min_equity = self
             .tally

@@ -6,8 +6,8 @@ Stock perps trade all weekend. The stocks don't. Over the weekend the perp moves
 and on Monday the real price arrives as a gap. liqsim answers two questions about that:
 
 1. How much backstop does a venue need, and of what kind? `liqsim stress` runs weekend shocks through the
-   venue's liquidation process and finds the smallest backstop that avoids auto-deleveraging. The backstop
-   is pluggable: a vault, an insurance fund, none, or a venue's own design.
+   venue's liquidation process and finds the smallest backstop that avoids auto-deleveraging, for a vault,
+   an insurance fund or none.
 2. Would a different rule have helped? `liqsim replay` re-runs liquidations that really happened under a
    rule the venue could use while the market is closed.
 
@@ -98,6 +98,42 @@ one (it takes small positions over and insures the rest) and compares it with th
 cargo run --release --example custom_backstop
 ```
 
+## When liquidations move the price
+
+By default the price path is the mark, whatever is sold into the book. With `[impact]` in the scenario,
+liquidation orders and the backstop's unwind move the mark too: `permanent` is the share of the distance
+they walk the book that stays in the price, and `half_life_minutes` is how fast that fades. In a thin book
+one liquidation's fills can then push the next position under maintenance.
+
+On the example with half of it staying and a one-hour half-life, a −15% weekend still needs $46.7k of
+backstop to stay clear of ADL, but that vault now ends $3.5k short. The selling pushes the mark down against
+the inventory it still holds.
+
+## Fitting the book
+
+A synthetic book needs a leverage mix, and venues don't publish one. `liqsim calibrate` fits it to
+liquidations that happened. For each weekend it takes the real price path, the open interest when it began
+and the notional liquidated along it. It tries every lookback and every pair of leverage mixes, one for the
+longs and one for the shorts, and ranks them by how close the simulated liquidations come to what was
+observed.
+
+The books it tries are history books. Each position opens at the price of its time over the lookback, and
+only those the price since hasn't liquidated are kept. That's what puts positions near their liquidation
+price: a book opened along a falling price holds longs entered above the mark, some with little margin left.
+
+On trade.xyz's NVDA perp, over the four weekends from September to November with the most liquidations,
+the best history book is typically within 1.33x of what was liquidated, and still 1.33x when each weekend
+is predicted by the fit to the other three. Books opened within a few percent of Friday's price do no better
+than 3.8x with one mix for both sides, and 1.9x with one for each. Only one of those weekends went up, so
+the fit can't tell 1x shorts from 1-2x, and `calibrate` says so when candidates tie.
+
+The example is a made-up market whose liquidations come from a known book. `calibrate` finds it, and prints
+it as a `[book]` to paste into a scenario:
+
+```sh
+cargo run --release -- calibrate --config examples/calibrate/calibrate.toml
+```
+
 ## Replaying real liquidations
 
 On Hyperliquid's US stock perps (trade.xyz, Paragon and Entropy) from September to November 2026, 48% of
@@ -126,10 +162,33 @@ cargo run --release -- replay --events examples/weekend/events.csv --candles exa
   --markets examples/weekend/markets.csv --rule guard:30 --rule band:0.10 --rule guard:30+band:0.10
 ```
 
+## Fetching Hyperliquid data
+
+`liqsim fetch` pulls one Hyperliquid market from its public API, which needs no key. Markets are named as
+Hyperliquid names them: `BTC`, or `xyz:NVDA` for a HIP-3 market.
+
+```sh
+cargo run --release -- fetch scenario --coin xyz:NVDA --out nvda.toml
+cargo run --release -- stress --scenario nvda.toml
+```
+
+- `fetch scenario` writes the market's mark, maximum leverage and open interest, and its depth measured from
+  five order-book snapshots. Hyperliquid's open interest counts both sides, so the scenario's is half of it.
+  Accounts, leverage mix, backstop and shock are the example's, marked as assumptions. One measurement is one
+  session: measure again in the other and replace that curve.
+- `fetch path --session us-equity` writes a mark path for a scenario's `path`, shut outside 09:30–16:00 New
+  York time on weekdays. Exchange holidays are not modelled. The same file serves as a history book's
+  `history`.
+- `fetch candles` and `fetch markets` write `candles.csv` and `markets.csv` for `replay`.
+
+Hyperliquid keeps only about the latest 5000 candles of each interval: three and a half days of 1-minute
+candles, 208 days of hourly ones.
+
 ## Assumptions
 
 - Maintenance margin is half the initial margin at maximum leverage, as on Hyperliquid.
-- Forced selling doesn't move the price. Funding isn't modelled. Each position has its own margin; there is no
+- Forced selling moves the price only with `[impact]`, and then by a fixed share of the depth it walks; the
+  share is an assumption. Funding isn't modelled. Each position has its own margin; there is no
   cross-margining yet.
 - Depth is the median of 130 Hyperliquid stock perps, recorded every minute on Dec 1–2, 2026. The closed-hours
   figures are from weeknights. Weekend books are probably thinner, which would push more onto the backstop.
@@ -139,7 +198,9 @@ cargo run --release -- replay --events examples/weekend/events.csv --candles exa
 ## Inputs
 
 `stress` and `venue` take one TOML file. [`examples/backstop/scenario.toml`](examples/backstop/scenario.toml)
-explains every field.
+explains every field. In place of a shock, `path = "path.csv"` runs a real price path, `time,mark,closed`. A
+history book reads `history = "history.csv"`, `time,mark`. `calibrate` takes a file like
+[`examples/calibrate/calibrate.toml`](examples/calibrate/calibrate.toml).
 
 `replay` takes three CSV files, with times like `2026-11-14T22:12:21Z`:
 
@@ -149,6 +210,9 @@ explains every field.
 - `candles.csv`: `market,interval,open_time,close`.
 - `markets.csv`: `market,max_leverage`.
 
+For a Hyperliquid market, [`liqsim fetch`](#fetching-hyperliquid-data) writes the scenario, a path or
+history, `candles.csv` and `markets.csv`. Liquidation events have to come from elsewhere.
+
 ## Development
 
 ```sh
@@ -157,15 +221,15 @@ cargo clippy --all-targets -- -D warnings
 PROPTEST_CASES=100000 cargo test --release   # longer random testing
 ```
 
-`liqsim-core` is the engine, with no dependencies: `venue` for the liquidation engine and `stress`, `replay`
-for replays. `liqsim-cli` is the `liqsim` command.
+`liqsim-core` is the engine, with no dependencies: `venue` for the liquidation engine, `stress` and the
+synthetic books, and `replay` for replays. `liqsim-cli` is the `liqsim` command, and a library that reads
+its input files; `fetch` is the only part of it that uses the network.
 
 ## Next
 
-- Fit the book to a venue's real open interest and past liquidations.
-- Let forced selling move the price, and add cross-margining.
-- Fetch Hyperliquid data directly.
-- An agent that proposes changes, such as a guard or a backstop top-up, within limits it can't override.
+- Cross-margining. One account's margin covers several markets, and stock perps gap together on Monday, so
+  this needs several markets in one run.
+- Fit the impact share, and enter positions in step with open interest rather than evenly over the lookback.
 
 ## License
 

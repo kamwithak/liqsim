@@ -43,12 +43,21 @@ source = "median Hyperliquid US stock perp, one side, Dec 1-2 2026 (closed = wee
 open = [[10, 23800], [25, 45800], [50, 188400], [100, 331800]]
 closed = [[10, 14300], [25, 28200], [50, 96900], [100, 204100]]
 
+# [impact]                 # liquidation orders move the mark; without this the path is the mark
+# permanent = 0.5          # share of the distance they walk the book that stays in the mark
+# half_life_minutes = 60   # how fast that push fades back to the path; leave out to keep it
+
 [book]
 # A synthetic book; or positions = "positions.csv" with account,size,entry,collateral.
 open_interest_usd = 5000000     # each side
-accounts_per_side = 300         # sizes fall off as 1/rank
-leverage = [[2, 0.30], [5, 0.30], [10, 0.25], [20, 0.15]]   # (leverage, share of accounts)
+long_accounts = 300             # accounts holding the longs; sizes fall off as 1/rank
+short_accounts = 300
+leverage = [[2, 0.30], [5, 0.30], [10, 0.25], [20, 0.15]]   # (leverage, share of accounts), both sides
+# long_leverage = [...]         # or a mix for each side, in place of leverage
+# short_leverage = [...]
 entry_spread = 0.01             # entries spread across ±1% of the mark
+# history = "history.csv"       # or entries along a price history (time,mark), in place of entry_spread:
+# lookback_days = 7             # opened over this many days, keeping only what the price since left open
 
 [shock]
 move = -0.20               # close to reopen

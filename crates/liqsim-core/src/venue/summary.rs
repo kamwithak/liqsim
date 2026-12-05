@@ -44,6 +44,9 @@ pub struct VenueSummary {
     pub backstop_end_inventory: f64,
     /// What the backstop cannot pay at the end.
     pub bad_debt: f64,
+    /// The furthest liquidations pushed the mark from the path, as a fraction of the path's price. Zero
+    /// without an [`Impact`](super::Impact).
+    pub max_impact: f64,
     /// Change in the sum of every party's cash: zero, up to rounding.
     pub conservation_error: f64,
 }
@@ -104,6 +107,7 @@ impl Venue {
         s.backstop_max_inventory = self.tally.backstop_max_inventory;
         s.backstop_end_inventory = self.backstop.size.abs() * mark;
         s.bad_debt = (-equity).max(0.0);
+        s.max_impact = self.tally.max_impact;
         s.conservation_error = self.total_cash() - self.tally.cash_at_start;
         s
     }

@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use liqsim_core::venue::{
-    Backstop, DepthProfile, Event, Holdings, InsuranceFund, NoBackstop, Offer, Partial,
+    Backstop, DepthProfile, Event, Holdings, Impact, InsuranceFund, NoBackstop, Offer, Partial,
     PositionSpec, Stage, Tick, TriggerPolicy, Vault, Venue, VenueParams, simulate,
 };
 
@@ -441,4 +441,96 @@ fn a_venue_can_plug_in_its_own_backstop() {
         Some(Stage::Adl),
         "over its limit, and it pays no shortfalls"
     );
+}
+
+/// Two 10x longs of 100 units at 100: `a` with $1,000 of margin, under maintenance below 94.74; `b` with
+/// $1,100, under it below 93.68. A thin book and a 300 bps slippage cap, so closing `a` (about $9,450)
+/// walks the bids about 156 bps.
+fn cascade(impact: Option<Impact>) -> Venue {
+    let thin = DepthProfile::new([(10.0, 1_000.0), (200.0, 12_000.0)]).unwrap();
+    let mut p = VenueParams::with_defaults(10.0, 1e6, thin.clone(), thin);
+    p.max_slippage_bps = 300.0;
+    p.impact = impact;
+    let long = |account: &str, collateral: f64| PositionSpec {
+        account: account.into(),
+        size: 100.0,
+        entry: 100.0,
+        collateral,
+    };
+    let path = [open(0, 94.5), open(1, 94.5), open(2, 94.5)];
+    simulate(&p, &[long("a", 1_000.0), long("b", 1_100.0)], &path).unwrap()
+}
+
+#[test]
+fn a_liquidation_pushes_the_mark_by_the_distance_it_walked() {
+    let thin = DepthProfile::new([(10.0, 1_000.0), (200.0, 12_000.0)]).unwrap();
+    let mut p = VenueParams::with_defaults(10.0, 1e6, thin.clone(), thin.clone());
+    p.max_slippage_bps = 300.0;
+    p.impact = Some(Impact {
+        permanent: 0.5,
+        half_life: None,
+    });
+    let a = PositionSpec {
+        account: "a".into(),
+        size: 100.0,
+        entry: 100.0,
+        collateral: 1_000.0,
+    };
+    let mut v = Venue::new(p, &[a], 94.5).unwrap();
+    v.step(open(0, 94.5));
+    assert!(
+        close_to(v.mark(), 94.5),
+        "the first step runs at the path's price"
+    );
+    assert_eq!(v.traders()[0].size, 0.0, "a closed in full");
+    // Half of the distance the close walked the bids stays in the mark.
+    let walked = thin.bps_at(100.0 * 94.5) / 1e4;
+    assert!(close_to(v.push(), 1.0 - 0.5 * walked));
+    v.step(open(1, 94.5));
+    assert!(close_to(v.mark(), 94.5 * (1.0 - 0.5 * walked)));
+    assert!(close_to(v.summary().max_impact, 0.5 * walked));
+}
+
+#[test]
+fn without_impact_one_liquidation_stays_one_and_with_it_the_next_follows() {
+    let fixed = cascade(None);
+    assert_eq!(fixed.traders()[0].stage, Some(Stage::Book));
+    assert_eq!(fixed.traders()[1].stage, None, "94.5 is above b's 93.68");
+    assert!(close_to(fixed.push(), 1.0));
+
+    let pushed = cascade(Some(Impact {
+        permanent: 1.0,
+        half_life: None,
+    }));
+    assert_eq!(pushed.traders()[0].stage, Some(Stage::Book));
+    assert!(
+        pushed.traders()[1].stage.is_some(),
+        "a's fills push the mark under b's maintenance line"
+    );
+}
+
+#[test]
+fn a_push_fades_by_half_each_half_life() {
+    let thin = DepthProfile::new([(10.0, 1_000.0), (200.0, 12_000.0)]).unwrap();
+    let mut p = VenueParams::with_defaults(10.0, 1e6, thin.clone(), thin);
+    p.max_slippage_bps = 300.0;
+    p.impact = Some(Impact {
+        permanent: 1.0,
+        half_life: Some(10),
+    });
+    let a = PositionSpec {
+        account: "a".into(),
+        size: 100.0,
+        entry: 100.0,
+        collateral: 1_000.0,
+    };
+    let mut v = Venue::new(p, &[a], 94.5).unwrap();
+    v.step(open(0, 94.5));
+    let after = v.push();
+    assert!(after < 1.0, "the close pushed the mark down");
+    // Nothing is left to liquidate, so ten milliseconds later only the fade moves it.
+    v.step(open(10, 94.5));
+    assert!(close_to(v.push().ln(), after.ln() / 2.0));
+    v.step(open(30, 94.5));
+    assert!(close_to(v.push().ln(), after.ln() / 8.0));
 }

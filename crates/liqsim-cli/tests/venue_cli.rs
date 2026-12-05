@@ -118,3 +118,24 @@ fn another_backstop_design_runs_on_the_same_scenario() {
         "a vault can:\n{vault}"
     );
 }
+
+#[test]
+fn impact_in_a_scenario_moves_the_mark() {
+    let text = std::fs::read_to_string(scenario()).unwrap().replace(
+        "[book]",
+        "[impact]\npermanent = 0.5\nhalf_life_minutes = 60\n\n[book]",
+    );
+    let path = std::env::temp_dir().join(format!("liqsim-impact-{}.toml", std::process::id()));
+    std::fs::write(&path, text).unwrap();
+    let out = liqsim(&[
+        "venue",
+        "--scenario",
+        path.to_str().unwrap(),
+        "--move=-0.15",
+    ]);
+    assert!(
+        out.contains("Liquidations move the mark: 50% of the distance they walk the book stays in it, half of that gone after 60 min."),
+        "{out}"
+    );
+    assert!(out.contains("mark pushed"), "{out}");
+}

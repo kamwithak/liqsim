@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::{Backstop, DepthProfile, Vault, VenueError};
+use crate::Millis;
 
 /// Large positions go to the book in slices: `fraction` of the position per step, when its notional is
 /// above `above_usd`. Hyperliquid documents 20% slices for large positions.
@@ -24,6 +25,20 @@ pub struct TriggerPolicy {
     /// Maintenance is tested at the mark clamped to `reference × (1 ± band)`, where the reference is the
     /// mark at the last step before the underlying shut.
     pub band: Option<f64>,
+}
+
+/// Liquidation orders move the price. Each step, the book is walked some distance from the mid by the
+/// liquidations and the backstop's unwind; `permanent` of that distance stays in the mark for the steps
+/// after, on top of the path, and fades back toward the path with `half_life`.
+///
+/// Without it the path is the mark whatever is sold into the book, which understates a cascade: in a thin
+/// book one liquidation's fills push the next position under maintenance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Impact {
+    /// Share of the distance walked that stays in the mark, from 0 (none) to 1 (all of it).
+    pub permanent: f64,
+    /// Time for half of the push to fade; `None` keeps it for the rest of the run.
+    pub half_life: Option<Millis>,
 }
 
 /// One market's liquidation engine.
@@ -53,6 +68,8 @@ pub struct VenueParams {
     pub book_open: DepthProfile,
     /// Depth while it is shut.
     pub book_closed: DepthProfile,
+    /// Whether liquidation orders move the mark; `None` leaves the path as it is.
+    pub impact: Option<Impact>,
 }
 
 impl VenueParams {
@@ -78,6 +95,7 @@ impl VenueParams {
             adl: true,
             book_open,
             book_closed,
+            impact: None,
         }
     }
 
@@ -115,6 +133,11 @@ impl VenueParams {
         }
         if !non_negative(self.backstop_capital) {
             return bad("backstop_capital must be at least 0");
+        }
+        if let Some(i) = self.impact
+            && !((0.0..=1.0).contains(&i.permanent) && i.half_life.is_none_or(|h| h > 0))
+        {
+            return bad("impact needs permanent in [0, 1] and a positive half-life");
         }
         self.backstop.validate()
     }

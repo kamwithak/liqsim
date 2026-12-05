@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use liqsim_core::venue::{
-    Backstop, DepthProfile, InsuranceFund, NoBackstop, Partial, PositionSpec, Tick, TriggerPolicy,
-    Vault, Venue, VenueParams,
+    Backstop, DepthProfile, Impact, InsuranceFund, NoBackstop, Partial, PositionSpec, Tick,
+    TriggerPolicy, Vault, Venue, VenueParams,
 };
 use proptest::prelude::*;
 
@@ -63,6 +63,7 @@ prop_compose! {
         partial in prop::option::of((0.0..5_000.0f64, 0.05..1.0f64)),
         fee in 0.0..0.01f64,
         depth in 100.0..1e6f64,
+        impact in impact(),
     ) -> VenueParams {
         let open = DepthProfile::new([(10.0, depth), (100.0, depth * 5.0)]).unwrap();
         let mut p = VenueParams::with_defaults(max_lev, capital, open.clone(), open.scaled(0.3));
@@ -71,8 +72,18 @@ prop_compose! {
         p.trigger = TriggerPolicy { guard_steps: guard, band };
         p.partial = partial.map(|(above_usd, fraction)| Partial { above_usd, fraction });
         p.liquidation_fee_rate = fee;
+        p.impact = impact;
         p
     }
+}
+
+fn impact() -> impl Strategy<Value = Option<Impact>> {
+    prop::option::of((0.0..=1.0f64, prop::option::of(1i64..20)).prop_map(
+        |(permanent, half_life)| Impact {
+            permanent,
+            half_life,
+        },
+    ))
 }
 
 proptest! {
@@ -88,8 +99,9 @@ proptest! {
             v.step(t);
             prop_assert!((v.total_cash() - start).abs() <= 1e-9 * scale, "cash created or destroyed");
             prop_assert!(v.net_size().abs() <= 1e-9 * scale, "longs and shorts out of balance");
+            let mark = v.mark();
             for tr in v.traders() {
-                prop_assert!(tr.equity(t.mark) >= -1e-9 * scale, "{} left at {} equity", tr.account, tr.equity(t.mark));
+                prop_assert!(tr.equity(mark) >= -1e-9 * scale, "{} left at {} equity", tr.account, tr.equity(mark));
             }
         }
     }
@@ -110,11 +122,13 @@ proptest! {
     #[test]
     fn a_clean_backstop_stays_clean_with_more_capital(
         positions in book(), ticks in path(), policy in backstop(), capital in 0.0..20_000.0f64, extra in 0.0..20_000.0f64,
+        impact in impact(),
     ) {
         let open = DepthProfile::new([(10.0, 1e5), (100.0, 5e5)]).unwrap();
         let clean = |c: f64| {
             let mut p = VenueParams::with_defaults(10.0, c, open.clone(), open.scaled(0.3));
             p.backstop = policy.clone();
+            p.impact = impact;
             let mut v = Venue::new(p, &positions, ticks[0].mark).unwrap();
             for &t in &ticks { v.step(t); }
             let s = v.summary();

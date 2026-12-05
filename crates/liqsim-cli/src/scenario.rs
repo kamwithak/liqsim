@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
+use liqsim_core::Millis;
 use liqsim_core::venue::{
-    Backstop, BookSpec, DepthProfile, InsuranceFund, NoBackstop, Partial, PositionSpec, Shock,
-    Tick, TriggerPolicy, Vault, VenueParams, synthetic_book, weekend_path,
+    Backstop, BookSpec, DepthProfile, Entries, Impact, InsuranceFund, NoBackstop, Partial,
+    PositionSpec, Shock, Tick, TriggerPolicy, Vault, VenueParams, synthetic_book, weekend_path,
 };
 use serde::Deserialize;
 
@@ -26,6 +27,7 @@ pub struct Scenario {
     #[serde(default)]
     adl: Adl,
     depth: Depth,
+    impact: Option<ImpactConfig>,
     book: Book,
     shock: Option<ShockConfig>,
     path: Option<PathBuf>,
@@ -138,6 +140,13 @@ impl Default for Adl {
     }
 }
 
+#[derive(Deserialize, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+struct ImpactConfig {
+    permanent: f64,
+    half_life_minutes: Option<f64>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Depth {
@@ -151,14 +160,14 @@ struct Depth {
 struct Book {
     positions: Option<PathBuf>,
     open_interest_usd: Option<f64>,
-    accounts_per_side: Option<usize>,
+    long_accounts: Option<usize>,
+    short_accounts: Option<usize>,
     leverage: Option<Vec<(f64, f64)>>,
-    #[serde(default = "one_percent")]
-    entry_spread: f64,
-}
-
-fn one_percent() -> f64 {
-    0.01
+    long_leverage: Option<Vec<(f64, f64)>>,
+    short_leverage: Option<Vec<(f64, f64)>>,
+    entry_spread: Option<f64>,
+    history: Option<PathBuf>,
+    lookback_days: Option<f64>,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -216,7 +225,71 @@ struct PathRow {
     closed: bool,
 }
 
+#[derive(Deserialize)]
+struct HistoryRow {
+    time: String,
+    mark: f64,
+}
+
+/// A mark path, `time,mark,closed`.
+///
+/// # Errors
+/// If the file cannot be read, a row does not parse, or it has no rows.
+pub fn read_path(file: &Path) -> Result<Vec<Tick>> {
+    let ticks = read_csv::<PathRow>(file)?
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            Ok(Tick {
+                time: parse_time(&r.time)
+                    .with_context(|| format!("{}:{}", file.display(), i + 2))?,
+                mark: r.mark,
+                closed: r.closed,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if ticks.is_empty() {
+        bail!("{} has no rows", file.display());
+    }
+    Ok(ticks)
+}
+
+/// A price history, `time,mark` (any other column, such as a path's `closed`, is ignored), in time order.
+///
+/// # Errors
+/// If the file cannot be read or a row does not parse.
+pub fn read_history(file: &Path) -> Result<Vec<(Millis, f64)>> {
+    let mut points = read_csv::<HistoryRow>(file)?
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            Ok((
+                parse_time(&r.time).with_context(|| format!("{}:{}", file.display(), i + 2))?,
+                r.mark,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    points.sort_by_key(|p| p.0);
+    points.dedup_by_key(|p| p.0);
+    Ok(points)
+}
+
+/// A lookback in days, as milliseconds.
+///
+/// # Errors
+/// If it is not positive and finite.
+pub fn days(lookback_days: f64) -> Result<Millis> {
+    if !(lookback_days > 0.0 && lookback_days.is_finite()) {
+        bail!("lookback_days must be positive");
+    }
+    Ok((lookback_days * 86_400_000.0).round() as Millis)
+}
+
 impl Scenario {
+    /// Read a scenario file. Files it names are found next to it.
+    ///
+    /// # Errors
+    /// If the file cannot be read or is not a valid scenario.
     pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -226,15 +299,22 @@ impl Scenario {
         Ok(s)
     }
 
+    /// The market's mark at the start.
+    #[must_use]
     pub fn mark(&self) -> f64 {
         self.market.mark
     }
 
+    /// Where the depth curve came from, if the scenario says.
+    #[must_use]
     pub fn depth_source(&self) -> Option<&str> {
         self.depth.source.as_deref()
     }
 
     /// The engine's settings, with the scenario's backstop or `kind` in its place.
+    ///
+    /// # Errors
+    /// If a setting is out of range.
     pub fn params(&self, kind: Option<Kind>) -> Result<VenueParams> {
         let l = &self.liquidation;
         let partial = match (l.partial_above_usd, l.partial_fraction) {
@@ -262,12 +342,23 @@ impl Scenario {
                 .context("[depth] open")?,
             book_closed: DepthProfile::new(self.depth.closed.iter().copied())
                 .context("[depth] closed")?,
+            impact: self.impact.map(|i| Impact {
+                permanent: i.permanent,
+                half_life: i
+                    .half_life_minutes
+                    .map(|m| (m * 60_000.0).round() as Millis),
+            }),
         };
         p.validate()?;
         Ok(p)
     }
 
-    /// The book: the positions file if given, otherwise the synthetic book the scenario describes.
+    /// The book: the positions file if given, otherwise the synthetic book the scenario describes. A
+    /// history book is taken at the start of the path file, or at the end of the history if there is
+    /// none.
+    ///
+    /// # Errors
+    /// If the positions or history file cannot be read, or the book cannot be built.
     pub fn positions(&self, maintenance_rate: f64) -> Result<Vec<PositionSpec>> {
         let b = &self.book;
         if let Some(file) = &b.positions {
@@ -282,18 +373,56 @@ impl Scenario {
                 })
                 .collect());
         }
-        let (Some(open_interest_usd), Some(accounts_per_side), Some(leverage)) =
-            (b.open_interest_usd, b.accounts_per_side, b.leverage.clone())
+        let long_leverage = b.long_leverage.as_ref().or(b.leverage.as_ref());
+        let short_leverage = b.short_leverage.as_ref().or(b.leverage.as_ref());
+        let (
+            Some(open_interest_usd),
+            Some(long_accounts),
+            Some(short_accounts),
+            Some(long_leverage),
+            Some(short_leverage),
+        ) = (
+            b.open_interest_usd,
+            b.long_accounts,
+            b.short_accounts,
+            long_leverage,
+            short_leverage,
+        )
         else {
             bail!(
-                "[book] needs positions = \"file.csv\", or open_interest_usd, accounts_per_side and leverage"
+                "[book] needs positions = \"file.csv\", or open_interest_usd, long_accounts, short_accounts and \
+                 leverage (or long_leverage and short_leverage)"
             );
+        };
+        let entries = match (&b.history, b.entry_spread) {
+            (Some(_), Some(_)) => bail!("[book] takes entry_spread or history, not both"),
+            (None, spread) => Entries::Spread(spread.unwrap_or(0.01)),
+            (Some(file), None) => {
+                let Some(lookback_days) = b.lookback_days else {
+                    bail!("[book] history needs lookback_days");
+                };
+                let history = read_history(&self.dir.join(file))?;
+                let start = match &self.path {
+                    Some(path) => read_path(&self.dir.join(path))?[0].time,
+                    None => history
+                        .last()
+                        .map(|p| p.0)
+                        .with_context(|| format!("{} has no rows", file.display()))?,
+                };
+                Entries::History {
+                    history,
+                    start,
+                    lookback: days(lookback_days).context("[book]")?,
+                }
+            }
         };
         let spec = BookSpec {
             open_interest_usd,
-            accounts_per_side,
-            leverage,
-            entry_spread: b.entry_spread,
+            long_accounts,
+            short_accounts,
+            long_leverage: long_leverage.clone(),
+            short_leverage: short_leverage.clone(),
+            entries,
             mark: self.market.mark,
         };
         Ok(synthetic_book(&spec, maintenance_rate)?)
@@ -301,6 +430,9 @@ impl Scenario {
 
     /// The scenario's shock with its move replaced by `total_move` if given. `None` when the scenario
     /// replays a path file instead and no move is given.
+    ///
+    /// # Errors
+    /// If there is neither a `[shock]` nor a path file, or the shock is out of range.
     pub fn shock(&self, total_move: Option<f64>) -> Result<Option<Shock>> {
         if total_move.is_none() && self.path.is_some() {
             return Ok(None);
@@ -315,20 +447,54 @@ impl Scenario {
     }
 
     /// The mark path: the shock's, or the path file's.
+    ///
+    /// # Errors
+    /// If there is neither a `[shock]` nor a path file, or the path file cannot be read.
     pub fn ticks(&self, total_move: Option<f64>) -> Result<Vec<Tick>> {
         match (self.shock(total_move)?, &self.path) {
             (Some(shock), _) => Ok(weekend_path(self.market.mark, &shock)),
-            (None, Some(file)) => read_csv::<PathRow>(&self.dir.join(file))?
-                .into_iter()
-                .map(|r| {
-                    Ok(Tick {
-                        time: parse_time(&r.time)?,
-                        mark: r.mark,
-                        closed: r.closed,
-                    })
-                })
-                .collect(),
+            (None, Some(file)) => read_path(&self.dir.join(file)),
             (None, None) => bail!("the scenario needs a [shock] or a path file"),
         }
     }
+}
+
+/// A scenario loaded and made ready to run: its settings and its book of positions.
+pub struct Setup {
+    /// The scenario as read.
+    pub scenario: Scenario,
+    /// The engine's settings.
+    pub params: VenueParams,
+    /// The book.
+    pub positions: Vec<PositionSpec>,
+}
+
+/// Load the scenario at `path`, with `kind` in place of its backstop design and `capital` in place of the
+/// backstop's capital when given, and ADL off if `no_adl`.
+///
+/// # Errors
+/// If the file cannot be read or parsed, a setting is out of range, or the book cannot be built.
+pub fn setup(path: &Path, kind: Option<Kind>, capital: Option<f64>, no_adl: bool) -> Result<Setup> {
+    let scenario = Scenario::load(path)?;
+    let mut params = scenario.params(kind)?;
+    if let Some(c) = capital {
+        params.backstop_capital = c;
+    }
+    params.adl &= !no_adl;
+    let positions = scenario.positions(params.maintenance_rate)?;
+    Ok(Setup {
+        scenario,
+        params,
+        positions,
+    })
+}
+
+/// One side's open interest, USD at `mark`.
+#[must_use]
+pub fn open_interest(positions: &[PositionSpec], mark: f64) -> f64 {
+    positions
+        .iter()
+        .filter(|p| p.size > 0.0)
+        .map(|p| p.size * mark)
+        .sum()
 }

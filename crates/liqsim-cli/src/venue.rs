@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use liqsim_core::venue::{
-    Event, PositionSpec, Shock, VenueParams, VenueSummary, min_backstop_capital, simulate,
-    weekend_path,
+    Event, Shock, VenueSummary, min_backstop_capital, simulate, weekend_path,
 };
 
+use liqsim_cli::scenario::{Kind, Setup, open_interest, setup};
+
 use crate::report::usd;
-use crate::scenario::{Kind, Scenario};
 
 #[derive(Parser)]
 pub struct VenueArgs {
@@ -57,42 +57,13 @@ pub struct StressArgs {
     ceiling: f64,
 }
 
-struct Setup {
-    scenario: Scenario,
-    params: VenueParams,
-    positions: Vec<PositionSpec>,
-}
-
-fn setup(path: &Path, kind: Option<Kind>, capital: Option<f64>, no_adl: bool) -> Result<Setup> {
-    let scenario = Scenario::load(path)?;
-    let mut params = scenario.params(kind)?;
-    if let Some(c) = capital {
-        params.backstop_capital = c;
-    }
-    params.adl &= !no_adl;
-    let positions = scenario.positions(params.maintenance_rate)?;
-    Ok(Setup {
-        scenario,
-        params,
-        positions,
-    })
-}
-
-fn open_interest(positions: &[PositionSpec]) -> f64 {
-    positions
-        .iter()
-        .filter(|p| p.size > 0.0)
-        .map(|p| p.size * p.entry)
-        .sum()
-}
-
 /// Two lines on what was run: the book, the shock, the backstop and the depth.
 fn header(s: &Setup, shock: Option<&Shock>) -> String {
     let p = &s.params;
     let mut out = format!(
         "{} accounts, {} open interest a side, {:.0}x max leverage.",
         s.positions.len(),
-        usd(open_interest(&s.positions)),
+        usd(open_interest(&s.positions, s.scenario.mark())),
         1.0 / (2.0 * p.maintenance_rate)
     );
     if let Some(shock) = shock {
@@ -112,6 +83,23 @@ fn header(s: &Setup, shock: Option<&Shock>) -> String {
     );
     if let Some(source) = s.scenario.depth_source() {
         let _ = write!(out, " Depth: {source}.");
+    }
+    if let Some(i) = p.impact {
+        let _ = write!(
+            out,
+            "\nLiquidations move the mark: {:.0}% of the distance they walk the book stays in it",
+            100.0 * i.permanent
+        );
+        match i.half_life {
+            Some(h) => {
+                let _ = write!(
+                    out,
+                    ", half of that gone after {:.0} min.",
+                    h as f64 / 60_000.0
+                );
+            }
+            None => out.push_str(" for the rest of the run."),
+        }
     }
     out.push('\n');
     out
@@ -205,6 +193,14 @@ fn summary(s: &VenueSummary) -> String {
     for (name, value, note) in lines {
         let _ = writeln!(out, "  {name:<20} {:>10}   {note}", usd(value));
     }
+    if s.max_impact > 0.0 {
+        let _ = writeln!(
+            out,
+            "  {:<20} {:>10}   the furthest liquidations moved the mark from the path",
+            "mark pushed",
+            format!("{:.2}%", 100.0 * s.max_impact)
+        );
+    }
     out
 }
 
@@ -213,35 +209,40 @@ pub fn stress(args: &StressArgs) -> Result<()> {
     let Some(base) = s.scenario.shock(Some(0.0))? else {
         bail!("stress needs a [shock] in the scenario")
     };
-    let oi = open_interest(&s.positions);
+    let oi = open_interest(&s.positions, s.scenario.mark());
     let mut out = format!(
         "Weekend moves through the liquidation engine, and the backstop each needs to stay clear of ADL.\n{}",
         header(&s, Some(&base))
     );
-    let columns = [
-        "move",
-        "accounts",
-        "liquidated",
-        "book",
-        "backstop",
-        "ADL",
-        "forced",
-        "deficit",
-        "deleveraged",
-        "ADL haircut",
-        "bad debt",
-        "backstop needed",
+    // The mark-pushed column only appears when liquidations can move the mark.
+    let pushed = s.params.impact.is_some();
+    let mut columns = vec![
+        ("move", 6),
+        ("accounts", 9),
+        ("liquidated", 11),
+        ("book", 6),
+        ("backstop", 9),
+        ("ADL", 6),
+        ("forced", 7),
+        ("deficit", 9),
+        ("deleveraged", 12),
+        ("ADL haircut", 12),
+        ("bad debt", 9),
     ];
-    let widths = [6, 9, 11, 6, 9, 6, 7, 9, 12, 12, 9, 20];
+    if pushed {
+        columns.push(("pushed", 7));
+    }
+    columns.push(("backstop needed", 20));
     let row = |cells: &[String]| -> String {
         cells
             .iter()
-            .zip(widths)
-            .map(|(c, w)| format!("{c:>w$}"))
+            .zip(&columns)
+            .map(|(c, &(_, w))| format!("{c:>w$}"))
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let _ = writeln!(out, "\n  {}", row(&columns.map(String::from)));
+    let titles: Vec<String> = columns.iter().map(|c| c.0.to_string()).collect();
+    let _ = writeln!(out, "\n  {}", row(&titles));
     for &m in &args.moves {
         let path = weekend_path(
             s.scenario.mark(),
@@ -265,7 +266,7 @@ pub fn stress(args: &StressArgs) -> Result<()> {
             Some(c) => format!("{} ({:.1}% of OI)", usd(c), 100.0 * c / oi),
             None => format!("none up to {}x OI", args.ceiling),
         };
-        let cells = [
+        let mut cells = vec![
             format!("{:.0}%", 100.0 * m),
             r.liquidated.iter().sum::<usize>().to_string(),
             usd(total),
@@ -277,9 +278,17 @@ pub fn stress(args: &StressArgs) -> Result<()> {
             r.adl_accounts.to_string(),
             usd(r.adl_haircut),
             usd(r.bad_debt),
-            needed,
         ];
+        if pushed {
+            cells.push(format!("{:.1}%", 100.0 * r.max_impact));
+        }
+        cells.push(needed);
         let _ = writeln!(out, "  {}", row(&cells));
+    }
+    if pushed {
+        out.push_str(
+            "\n  pushed: the furthest liquidations and the backstop's unwind moved the mark from the path.",
+        );
     }
     out.push_str(concat!(
         "\n  accounts: liquidated at any step. liquidated: notional, split by where it went. deficit: equity\n",

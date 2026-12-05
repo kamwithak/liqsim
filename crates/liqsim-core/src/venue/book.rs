@@ -65,8 +65,10 @@ impl DepthProfile {
         self.points.last().map_or(0.0, |p| p.1)
     }
 
-    /// Distance from the mid at which cumulative depth reaches `usd`.
-    fn bps_at(&self, usd: f64) -> f64 {
+    /// Distance from the mid, in bps, at which cumulative depth reaches `usd`: how far a market order for
+    /// `usd` walks the book. Past the last point, the last point's distance.
+    #[must_use]
+    pub fn bps_at(&self, usd: f64) -> f64 {
         for ((b0, d0), (b1, d1)) in self.segments() {
             if usd <= d1 {
                 return b0 + (b1 - b0) * (usd - d0) / (d1 - d0);

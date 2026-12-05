@@ -1,9 +1,9 @@
 //! `liqsim`: replay recorded perp liquidations under closed-market rules and print what each rule would
 //! have spared, and at what cost to the venue. See the repository README for the input formats.
 
-mod input;
+mod calibrate;
+mod fetch;
 mod report;
-mod scenario;
 mod venue;
 
 use std::collections::HashMap;
@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use liqsim_cli::input;
 use liqsim_core::replay::{Liquidation, Rule, Scored, replay, score, summarize};
 
 #[derive(Parser)]
@@ -28,6 +29,10 @@ enum Command {
     Venue(venue::VenueArgs),
     /// Run several shocks and find, for each, the backstop that keeps it from reaching ADL.
     Stress(venue::StressArgs),
+    /// Fit a book's leverage and entry history to liquidations that happened.
+    Calibrate(calibrate::CalibrateArgs),
+    /// Pull a Hyperliquid market's candles, mark path, leverage or a ready-to-run scenario from its public API.
+    Fetch(fetch::FetchArgs),
 }
 
 #[derive(Parser)]
@@ -64,6 +69,8 @@ fn main() -> Result<()> {
         Command::Replay(args) => run(&args),
         Command::Venue(args) => venue::venue(&args),
         Command::Stress(args) => venue::stress(&args),
+        Command::Calibrate(args) => calibrate::calibrate(&args),
+        Command::Fetch(args) => fetch::fetch(&args),
     }
 }
 

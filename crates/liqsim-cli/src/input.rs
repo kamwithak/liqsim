@@ -1,16 +1,19 @@
-//! Reading the three CSV inputs.
+//! Reading the CSV inputs: liquidations, candles, markets, and any CSV with a header.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
 use liqsim_core::Millis;
 use liqsim_core::replay::{Liquidation, PriceSeries, Side, Verdict, Window};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 /// "15m" → 900 000.
+///
+/// # Errors
+/// If it is not a positive whole number followed by m, h or d.
 pub fn interval_millis(s: &str) -> Result<Millis> {
     let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     let n: i64 = n
@@ -29,6 +32,9 @@ pub fn interval_millis(s: &str) -> Result<Millis> {
 }
 
 /// RFC 3339 (`2026-11-14T22:12:21Z`), the same with a space, or a bare date taken as midnight UTC.
+///
+/// # Errors
+/// If it is none of those.
 pub fn parse_time(s: &str) -> Result<Millis> {
     let s = s.trim();
     if let Ok(t) = DateTime::parse_from_rfc3339(s) {
@@ -41,11 +47,7 @@ pub fn parse_time(s: &str) -> Result<Millis> {
         return Ok(t.and_utc().timestamp_millis());
     }
     if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Ok(d
-            .and_hms_opt(0, 0, 0)
-            .expect("midnight exists")
-            .and_utc()
-            .timestamp_millis());
+        return Ok(d.and_time(NaiveTime::MIN).and_utc().timestamp_millis());
     }
     bail!("unreadable time {s:?}: use RFC 3339, e.g. 2026-11-14T22:12:21Z")
 }
@@ -66,6 +68,10 @@ struct EventRow {
     verdict: Option<String>,
 }
 
+/// The liquidations in an events CSV.
+///
+/// # Errors
+/// If the file cannot be read, or a row does not parse, naming the row.
 pub fn events(path: &Path) -> Result<Vec<Liquidation>> {
     let mut out = Vec::new();
     for (i, r) in read_csv::<EventRow>(path)?.into_iter().enumerate() {
@@ -134,6 +140,10 @@ struct CandleRow {
     close: f64,
 }
 
+/// Each market's closes at `interval` from a candles CSV, on a grid of `step`.
+///
+/// # Errors
+/// If the file cannot be read, a row does not parse, or it has no candles at `interval`.
 pub fn candles(path: &Path, interval: &str, step: Millis) -> Result<HashMap<String, PriceSeries>> {
     let mut by_market: HashMap<String, Vec<(Millis, f64)>> = HashMap::new();
     for (i, r) in read_csv::<CandleRow>(path)?.into_iter().enumerate() {
@@ -158,6 +168,10 @@ struct MarketRow {
     max_leverage: f64,
 }
 
+/// Each market's maximum leverage from a markets CSV.
+///
+/// # Errors
+/// If the file cannot be read, a row does not parse, or a leverage is below 1.
 pub fn markets(path: &Path) -> Result<HashMap<String, f64>> {
     let mut out = HashMap::new();
     for (i, r) in read_csv::<MarketRow>(path)?.into_iter().enumerate() {
@@ -174,6 +188,9 @@ pub fn markets(path: &Path) -> Result<HashMap<String, f64>> {
 }
 
 /// Every row of a CSV with a header, trimmed. A row that does not parse names its file and line.
+///
+/// # Errors
+/// If the file cannot be opened or a row does not parse.
 pub fn read_csv<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)

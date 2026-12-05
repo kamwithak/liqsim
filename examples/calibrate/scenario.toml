@@ -1,0 +1,33 @@
+# ACME, the made-up stock perp that calibrate.toml fits.
+#
+#   liqsim venue --scenario examples/calibrate/scenario.toml
+#
+# calibrate uses the market, the liquidation engine, the backstop and the depth here, and not [book]. That
+# holds the book generate.py made the observed liquidations with, which calibrate should find.
+
+# The weekend `liqsim venue` runs. A history book is taken at its first time, and the mark is the price then.
+path = "path-feb-13.csv"
+
+[market]
+mark = 100.7454
+max_leverage = 10
+
+[backstop]
+kind = "vault"
+capital_usd = 5000000
+
+[depth]
+source = "median Hyperliquid US stock perp, one side, Dec 1-2 2026 (closed = weeknight hours)"
+open = [[10, 23800], [25, 45800], [50, 188400], [100, 331800]]
+closed = [[10, 14300], [25, 28200], [50, 96900], [100, 204100]]
+
+[book]
+# A history book: positions opened at the mark of their time over the lookback, and only those the price
+# since has not liquidated.
+open_interest_usd = 20000000
+long_accounts = 400
+short_accounts = 150
+long_leverage = [[2, 0.1], [3, 0.15], [5, 0.3], [10, 0.45]]    # mostly 5-10x
+short_leverage = [[2, 0.4], [3, 0.3], [5, 0.2], [10, 0.1]]  # mostly 2-3x
+history = "history.csv"
+lookback_days = 7

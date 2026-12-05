@@ -21,7 +21,8 @@
 //!
 //! Every transfer is between two parties (traders, the backstop, and the book's makers), so the sum of
 //! their cash never changes and longs always equal shorts. The mark is an input: liquidations move fills,
-//! not the mark.
+//! not the mark, unless an [`Impact`] is set, in which case what they walk the book through also moves
+//! the mark for the steps after.
 
 mod backstop;
 mod book;
@@ -35,8 +36,8 @@ use std::fmt;
 pub use backstop::{Backstop, Holdings, InsuranceFund, NoBackstop, Offer, Unwind, Vault};
 pub use book::{DepthProfile, Fill};
 pub use engine::{Event, Party, PositionSpec, Stage, Tick, Trader, Venue, simulate};
-pub use params::{Partial, TriggerPolicy, VenueParams};
-pub use scenario::{BookSpec, Shock, min_backstop_capital, synthetic_book, weekend_path};
+pub use params::{Impact, Partial, TriggerPolicy, VenueParams};
+pub use scenario::{BookSpec, Entries, Shock, min_backstop_capital, synthetic_book, weekend_path};
 pub use summary::VenueSummary;
 
 /// What can go wrong setting a venue up.

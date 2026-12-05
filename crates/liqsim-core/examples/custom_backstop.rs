@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use liqsim_core::venue::{
-    Backstop, BookSpec, DepthProfile, Holdings, InsuranceFund, NoBackstop, Offer, Shock, Vault,
-    VenueParams, min_backstop_capital, simulate, synthetic_book, weekend_path,
+    Backstop, BookSpec, DepthProfile, Entries, Holdings, InsuranceFund, NoBackstop, Offer, Shock,
+    Vault, VenueParams, min_backstop_capital, simulate, synthetic_book, weekend_path,
 };
 
 /// Takes positions over up to `max_position_usd` each; pays shortfalls on the rest.
@@ -60,11 +60,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (100.0, 204_100.0),
     ])?;
     let base = VenueParams::with_defaults(20.0, 50_000.0, open, closed);
+    let mix = vec![(2.0, 0.30), (5.0, 0.30), (10.0, 0.25), (20.0, 0.15)];
     let book = BookSpec {
         open_interest_usd: 5e6,
-        accounts_per_side: 300,
-        leverage: vec![(2.0, 0.30), (5.0, 0.30), (10.0, 0.25), (20.0, 0.15)],
-        entry_spread: 0.01,
+        long_accounts: 300,
+        short_accounts: 300,
+        long_leverage: mix.clone(),
+        short_leverage: mix,
+        entries: Entries::Spread(0.01),
         mark: 100.0,
     };
     let positions = synthetic_book(&book, base.maintenance_rate)?;

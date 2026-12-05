@@ -1,7 +1,8 @@
 # The model
 
 Everything here is in `liqsim-core`; this page states it without the code. The first half is `replay`;
-the second, from [The venue](#the-venue), is `venue` and `stress`.
+the second, from [The venue](#the-venue), is `venue` and `stress`, then [the book](#the-book) and
+[calibration](#calibration).
 
 ## Inputs
 
@@ -116,6 +117,12 @@ At each tick `(time, mark, closed)`:
    - A solvent remainder waits for the next step.
 4. The backstop unwinds as its policy's `unwind` orders: up to a USD amount, no further than a distance
    from the mark, after the depth liquidations took this step.
+5. With an **impact** `(permanent, half_life)`, the depth taken this step moves the mark. If sells took
+   `b` USD of bids and buys `a` USD of asks, the book was walked `d_b` and `d_a` bps, the distances at which
+   the profile's depth reaches `b` and `a`. The **push** `π` (1 at the start) becomes
+   `π × (1 + permanent × (d_a − d_b) / 10⁴)`, and every later step runs at the tick's mark × `π`. Between
+   steps `t` apart, `π` fades to `π^(0.5^(t / half_life))`: half of it, in log terms, per half-life.
+   Without an impact `π` stays 1.
 
 ### Backstop policies
 
@@ -137,8 +144,39 @@ Per run: traders liquidated by the deepest stage each reached, and notional at e
 event); the **traders' cost of liquidation**, each liquidated trader's equity before the step's waterfall
 (floored at zero) less what they kept; the **deficit**, negative equity at the start of a liquidation; the
 accounts ADL closed against and their **haircut**, `size · |bankruptcy price − mark|`; the backstop's takeovers,
-forced takeovers, insurance paid, PnL, lowest equity, peak and final inventory; and **bad debt**, the
-backstop's negative equity at the end.
+forced takeovers, insurance paid, PnL, lowest equity, peak and final inventory; **bad debt**, the
+backstop's negative equity at the end; and, with an impact, the furthest the push took the mark from the
+path, `max |π − 1|`.
+
+### The book
+
+A synthetic book has `n_long` and `n_short` accounts. Account `k` on a side (from 0) holds a share of that
+side's open interest proportional to `1 / (k + 1)`, valued at the mark. Its leverage `ℓ` is dealt from its
+side's mix: the first mix entry whose cumulative share exceeds `frac(k × 0.618…)`. Collateral is
+`size × entry / ℓ`.
+
+- **Spread** entries are evenly spaced across `mark × (1 ± w)`, longs from low to high and shorts from high
+  to low by rank. A leverage that would start a position under maintenance is refused.
+- **History** entries come from a price history `(tᵢ, pᵢ)` and a lookback `L` before the start `T`. Account
+  `k` opened at `T − L × (1 − frac((k + 1) × 0.7548…))`, at the last history price at or before then. It
+  is **open** at the start only if, at every history price after its entry and at the starting mark, its
+  equity `entry / ℓ + s·(p − entry)` per unit is at least maintenance `m·p`; for a long the lowest such
+  price decides, for a short the highest. Positions not open are dropped, and the side's open interest is
+  shared among the rest by the same `1 / (k + 1)` weights. A side with nothing open is refused.
+
+The two irrational steps keep an account's leverage independent of its size rank and of when it opened.
+
+### Calibration
+
+A **window** is a mark path (its first tick is the start), the open interest each side then, and the
+notional observed liquidated along it. A **candidate** is a lookback and a mix for each side. For each
+candidate and window, a history book is built and run through the path; its **liquidated notional** is the
+book, backstop, ADL and forced notional together. A candidate whose book cannot be built on a window is not
+ranked.
+
+The **error** on a window is `|ln((simulated + 1) / (observed + 1))|`, and a candidate's is the mean over
+windows, reported as the factor `exp(mean)`. **Leave one out** predicts each window with the candidate that
+has the least error on the others, and reports the factor of those predictions' mean error.
 
 ### Stress
 

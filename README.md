@@ -224,6 +224,8 @@ PROPTEST_CASES=100000 cargo test --release   # longer random testing
 `liqsim-core` is the engine, with no dependencies: `venue` for the liquidation engine, `stress` and the
 synthetic books, and `replay` for replays. `liqsim-cli` is the `liqsim` command, and a library that reads
 its input files; `fetch` is the only part of it that uses the network.
+[liqsim-agent](https://github.com/kamwithak/liqsim-agent) builds on both: it lets a script or a language
+model propose closed-hours rules and backstop top-ups, and approves only those within the venue's limits.
 
 ## Next
 
